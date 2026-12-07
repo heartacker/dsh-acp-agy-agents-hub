@@ -700,7 +700,7 @@
       return h(React.Fragment, null,
         h('div', {
           ref: groupRef,
-          className: 'ahub-group',
+          className: activeOwner !== 'dsh' ? 'ahub-group ahub-group-takeover' : 'ahub-group',
           role: 'group',
           'aria-label': '当前窗口接管者',
         },
@@ -825,8 +825,12 @@
     const CSS = [
       /* ---- 大胶囊 + 独立小胶囊 ---- */
       '.ahub-group { display: inline-flex; align-items: center; gap: 2px; height: 26px; padding: 2px;',
-      '  border: 1px solid var(--dsw-alias-border-l1); border-radius: 13px;',
+      '  border: 1.5px solid var(--dsw-alias-border-l3, var(--dsw-alias-border-l2, rgba(128,128,128,0.4))); border-radius: 13px;',
       '  background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,0.12)); }',
+      '.ahub-group:hover { border-color: var(--dsw-alias-border-l4, var(--dsw-alias-border-l3)); }',
+      /* 被外部 Agent 接管时，大胶囊边框染上主题色，一眼可辨当前窗口被谁接管 */
+      '.ahub-group-takeover, .ahub-group-takeover:hover {',
+      '  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 65%, var(--dsw-alias-border-l3, rgba(128,128,128,0.4))); }',
       '.ahub-seg { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 8px;',
       '  border: none; border-radius: 10px; background: transparent;',
       '  color: var(--dsw-alias-label-secondary); font-size: 11px; line-height: 1;',
