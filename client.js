@@ -190,6 +190,8 @@
       const [notice, setNotice] = useState('')
       const [dirSnap, setDirSnap] = useState(null)
       const [isRunning, setIsRunning] = useState(false)
+      const [agySessions, setAgySessions] = useState(null)
+      const [agyCommands, setAgyCommands] = useState([])
       const groupRef = useRef(null)
       const menuRef = useRef(null)
       const lastReportedNativeRef = useRef('')
@@ -217,6 +219,7 @@
         setNotice('')
         load(sessionId)
       }, [sessionId])
+
 
       useEffect(() => {
         if (sessionId === '') {
@@ -324,6 +327,30 @@
           : (hostBinding?.transport ?? data?.prefs?.agyTransport ?? 'acp')
 
       const activeAgent = agents.find(a => a.id === activeOwner) ?? agents[0]
+
+      // AGY popover extras: resumable conversation list + the agent's slash
+      // commands (both fetched lazily only while the AGY popover is open).
+      const agyPopoverOpen = popover?.kind === 'active' && activeAgent?.kind === 'agy'
+      useEffect(() => {
+        if (!agyPopoverOpen || sessionId === '') return undefined
+        let cancelled = false
+        const fetchExtras = async () => {
+          try {
+            const qs = `?sessionId=${encodeURIComponent(sessionId)}`
+            const [sessionsInfo, commandsInfo] = await Promise.all([
+              getJson(`/agent-hub/agy-sessions${qs}`),
+              getJson(`/agent-hub/commands${qs}`).catch(() => ({ commands: [] })),
+            ])
+            if (cancelled) return
+            setAgySessions(sessionsInfo)
+            setAgyCommands(Array.isArray(commandsInfo?.commands) ? commandsInfo.commands : [])
+          } catch {
+            if (!cancelled) setAgySessions({ error: '会话列表加载失败' })
+          }
+        }
+        fetchExtras()
+        return () => { cancelled = true }
+      }, [agyPopoverOpen, sessionId])
 
       const applyHostResult = result => {
         if (result?.prefs !== undefined || result?.binding !== undefined) {
@@ -685,6 +712,84 @@
                 }),
               )
             : null,
+          activeAgent?.kind === 'agy' && agySessions !== null && !agySessions.error
+            ? h('div', { className: 'ahub-sessions' },
+                h('div', { className: 'ahub-sessions-head' },
+                  h('span', { className: 'ahub-modes-label' }, `agy 会话（${Array.isArray(agySessions?.sessions) ? agySessions.sessions.length : 0}）`),
+                  h('button', {
+                    type: 'button',
+                    className: 'ahub-link-btn',
+                    disabled: busy || sessionId === '',
+                    title: '恢复最近更新的 agy 会话（等价 agy -c）',
+                    onClick: async () => {
+                      const first = (agySessions?.sessions ?? []).find(s => (s?.id ?? '') !== '')
+                      if (first === undefined) return
+                      setBusy(true); setError('')
+                      try {
+                        await postJson('/agent-hub/resume', {
+                          sessionId,
+                          backend: activeAgyTransport === 'direct' ? 'direct' : 'antigravity-acp',
+                          convId: first.id,
+                        })
+                        setNotice(`已绑定 agy 会话 ${first.id.slice(0, 8)}…，下一轮恢复其上下文`)
+                      } catch (e) { setError(e instanceof Error ? e.message : String(e)) } finally { setBusy(false) }
+                    },
+                  }, '⟳ 恢复最近 (agy -c)'),
+                ),
+                h('div', { className: 'ahub-session-list' },
+                  (agySessions?.sessions ?? []).slice(0, 8).map(row => {
+                    const currentId = activeAgyTransport === 'direct'
+                      ? agySessions?.current?.direct
+                      : agySessions?.current?.acp
+                    const isCurrent = typeof currentId === 'string' && currentId === row.id
+                    return h('button', {
+                      key: row.id,
+                      type: 'button',
+                      className: 'ahub-session' + (isCurrent ? ' ahub-session-on' : ''),
+                      disabled: busy,
+                      title: `${row.id}${row.cwd !== '' ? `\n${row.cwd}` : ''}`,
+                      onClick: async () => {
+                        setBusy(true); setError('')
+                        try {
+                          await postJson('/agent-hub/resume', {
+                            sessionId,
+                            backend: activeAgyTransport === 'direct' ? 'direct' : 'antigravity-acp',
+                            convId: row.id,
+                          })
+                          setNotice(`已绑定 agy 会话 ${row.id.slice(0, 8)}…，下一轮恢复其上下文`)
+                        } catch (e) { setError(e instanceof Error ? e.message : String(e)) } finally { setBusy(false) }
+                      },
+                    },
+                      h('span', { className: 'ahub-session-title' },
+                        (row.title !== '' ? row.title : '(untitled)'),
+                        isCurrent ? h('span', { className: 'ahub-model-check' }, ' ✓当前') : null),
+                      h('span', { className: 'ahub-session-meta' },
+                        row.cwdMatch ? h('span', { className: 'ahub-session-badge' }, '本工作区') : null,
+                        h('span', null, String(row.updatedAt ?? '').replace('T', ' ').slice(0, 16))))
+                  }),
+                ),
+              )
+            : activeAgent?.kind === 'agy' && agySessions?.error
+              ? h('div', { className: 'ahub-menu-empty' }, String(agySessions.error))
+              : null,
+          activeAgent?.kind === 'agy' && agyCommands.length > 0
+            ? h('div', { className: 'ahub-cmds' },
+                h('span', { className: 'ahub-modes-label' }, '斜杠命令（点击复制）'),
+                h('div', { className: 'ahub-cmd-list' },
+                  agyCommands.slice(0, 24).map(cmd => h('button', {
+                    key: cmd.name,
+                    type: 'button',
+                    className: 'ahub-cmd',
+                    disabled: busy,
+                    title: cmd.description !== '' ? cmd.description : cmd.name,
+                    onClick: () => {
+                      try { navigator.clipboard?.writeText(cmd.name) } catch { /* clipboard unavailable */ }
+                      setNotice(`已复制 ${cmd.name}`)
+                    },
+                  }, cmd.name)),
+                ),
+              )
+            : null,
           h('div', { className: 'ahub-menu-foot ahub-foot-row' },
             h('span', null, '右侧模型列表已限定为当前接管者'),
             h('button', {
@@ -893,6 +998,24 @@
       '  background: transparent; color: var(--dsw-alias-label-secondary); font-size: 10px; cursor: pointer; font-family: inherit; }',
       '.ahub-mode:hover { color: var(--dsw-alias-label-primary); border-color: var(--dsw-alias-brand-primary); }',
       '.ahub-mode-on { color: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); }',
+      /* ---- AGY 会话恢复 + 斜杠命令 ---- */
+      '.ahub-sessions { padding: 6px 4px 2px; border-top: 1px solid var(--dsw-alias-border-l1); }',
+      '.ahub-sessions-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }',
+      '.ahub-session-list { display: flex; flex-direction: column; gap: 1px; max-height: 180px; overflow: auto; margin-top: 3px; }',
+      '.ahub-session { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 4px 8px;',
+      '  border: none; border-radius: 6px; background: transparent; color: var(--dsw-alias-label-primary);',
+      '  font-size: 11px; text-align: left; cursor: pointer; font-family: inherit; }',
+      '.ahub-session:hover { background: var(--dsw-alias-interactive-bg-hover); }',
+      '.ahub-session-on { background: var(--dsw-alias-interactive-bg-hover); }',
+      '.ahub-session-title { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }',
+      '.ahub-session-meta { display: flex; align-items: center; gap: 6px; font-size: 10px; color: var(--dsw-alias-label-tertiary); }',
+      '.ahub-session-badge { padding: 0 5px; border-radius: 8px; font-size: 9px; color: var(--dsw-alias-brand-primary);',
+      '  border: 1px solid var(--dsw-alias-brand-primary); }',
+      '.ahub-cmds { padding: 4px 4px 2px; border-top: 1px solid var(--dsw-alias-border-l1); }',
+      '.ahub-cmd-list { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }',
+      '.ahub-cmd { padding: 1px 7px; border-radius: 9px; border: 1px solid var(--dsw-alias-border-l1); background: transparent;',
+      '  color: var(--dsw-alias-label-secondary); font-size: 10px; cursor: pointer; font-family: inherit; }',
+      '.ahub-cmd:hover { color: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); }',
       /* ---- 工具卡进度 ---- */
       '.agy-live-running { color: var(--dsw-alias-brand-primary); }',
       '.agy-live-step { font-size: 11px; line-height: 17px; color: var(--dsw-alias-label-secondary);',

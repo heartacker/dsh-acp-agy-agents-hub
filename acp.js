@@ -303,6 +303,8 @@ export class AcpRuntime {
     this.activeSignals = new Map()
     /** key → tail Promise for serializing prompt() calls per session key */
     this.sessionQueues = new Map()
+    /** key → slash commands from the last available_commands_update */
+    this.sessionCommands = new Map()
     /** per-key update listeners (key, update) => void */
     this.updateListeners = new Set()
     this.agentInfo = null
@@ -417,6 +419,7 @@ export class AcpRuntime {
     this.sessions.clear()
     this.byAcpId.clear()
     this.loadingSessions.clear()
+    this.sessionCommands.clear()
     this.log('warn', 'connection closed; session registry cleared')
   }
 
@@ -424,10 +427,28 @@ export class AcpRuntime {
     const params = message.params ?? {}
     if (typeof params.sessionId === 'string' && this.loadingSessions.has(params.sessionId)) return
     const key = this.byAcpId.get(params.sessionId)
-    if (key === undefined) return
     const update = params.update ?? params
+    // available_commands_update: the agent's slash-command catalog for this
+    // session (agy sends it after prompts); cached for /agy commands + the
+    // picker popover. Tolerant of both nesting shapes like onUpdate above.
+    const kind = update?.sessionUpdate ?? update?.update?.sessionUpdate
+    if (kind === 'available_commands_update') {
+      const rawCommands = update.commands ?? update.update?.commands
+      if (Array.isArray(rawCommands) && key !== undefined) {
+        const commands = rawCommands
+          .map(c => ({ name: String(c?.name ?? ''), description: String(c?.description ?? '') }))
+          .filter(c => c.name !== '')
+        if (commands.length > 0) this.sessionCommands.set(key, commands)
+      }
+    }
+    if (key === undefined) return
     for (const listener of [...(this.updateListeners ?? [])]) listener(key, update)
     this.onSessionUpdate(key, update)
+  }
+
+  /** Slash commands last advertised for a caller key (empty before the agent sends any). */
+  commandsFor(key) {
+    return this.sessionCommands.get(key) ?? []
   }
 
   /** session/request_permission → permission broker → JSON-RPC response. */
@@ -782,6 +803,7 @@ export class AcpRuntime {
     this.byAcpId.clear()
     this.loadingSessions.clear()
     this.sessionQueues.clear()
+    this.sessionCommands.clear()
   }
 }
 

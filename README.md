@@ -138,6 +138,33 @@ dsh plugin add dsh-acp-agy-agents-hub
 - `.dsh-debug/test-antigravity.mjs`：直连后端单元测试（真实抓包帧）
 - `.dsh-debug/test-antigravity-apply.mjs`：直连端到端干跑（stub 审批链）
 
+## DSH ↔ ACP 能力映射（研究结论）
+
+| DSH 能力 | 映射方式 | 状态 |
+| --- | --- | --- |
+| 权限管理（审批卡） | ACP `session/request_permission` → DSH `ctx.approval.request`；`permissions: skip` 时自动放行 | ✅ 双向打通 |
+| 模型选择 | 大胶囊/模型选择器 → `session/set_model`（目录来自 `session/new`）；右侧原生选择器按接管者隔离 | ✅ |
+| 执行模式 | 大胶囊模式 chips → `session/set_mode`（default/accept-edits/auto/plan；copilot 为 agent/plan/autopilot） | ✅ |
+| 斜杠命令 | agy 经 `available_commands_update` 推送 → `/agy commands` + 大胶囊弹层"斜杠命令"区（点击复制） | ✅ 只读透出 |
+| 提示词引导 | ① 配置 `guidance`：注入每个【新建】外部会话的首个 prompt（ACP 无 system-prompt 字段，以首帧指令块实现；各 acpAgents 可覆盖）② agy 原生读工作区 `AGENTS.md` ③ copilot 原生读 `.github/copilot-instructions.md` | ✅ 互补三层 |
+| 上下文用量 | `usage_update {used,size}` → reasoning 区 `[context used/size]` | ✅ |
+| **ask-user 提问** | **ACP 协议无此机制**（只有 request_permission），外部 agent 无法触发 DSH 提问卡；其内部澄清只能靠 agent 自身多轮文本 | ❌ 协议限制 |
+| /usage 配额 | 仅 agy：`/agy usage`（`agy usage` CLI）；copilot 等无 ACP 配额接口 | ⚠️ agy 专属 |
+| DSH 工具/Skill 目录 | 不透传（外部 agent 自带工具集）；显式 `/技能名` 调用的正文会随消息合并带给外部 agent | 按设计 |
+
+## 会话恢复（resume）
+
+- **大胶囊 AGY 弹层 → "agy 会话"区**：列出 agy 历史会话（ACP `session/list`，带 cwd；ACP 不可用时回退 `agy conversations list`），**当前工作区的会话排前并带"本工作区"徽标**，点击即绑定；"⟳ 恢复最近 (agy -c)" 一键恢复最近一条
+- **`/agy resume [id]`**：不带 id = 恢复最近一条（等价 `agy -c`）；直连后端下一轮走 `--conversation`，ACP 后端下一轮走 `session/load`
+- 恢复的会话不注入 guidance、不注入 DSH 历史摘要（保留 agy 原上下文）
+
+## 切换时的上下文与提示词注入行为
+
+- **切到已有绑定的 agent**：只发送自该 agent 上次发言以来的新消息（末尾连续 user 消息合并，DSH 注入的 `Time sampled...` 等元信息帧不再吞掉真实输入）
+- **切到新 agent / 新建绑定**：注入 `[Prior conversation context]` 近期历史摘要
+- **中途切走再切回**：期间发生在其他 agent 上的对话以 `[Turns on another agent since last message]` 补入
+- **DSH 系统提示词/技能目录**：不注入外部 agent（它们有自己的工具体系）；新会话的 guidance 配置例外（见上表）
+
 ## 已知边界
 
 - ACP 后端下 agy 是完整 agent 而非裸 LLM：DSH 侧工具 schema 不透传（agy 用自己的工具）

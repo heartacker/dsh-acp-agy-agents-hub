@@ -604,6 +604,14 @@ export async function apply(ctx, config) {
     maxOutputChars: Number(config?.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS),
     permissions: config?.permissions === 'ask' ? 'ask' : 'skip',
     stateDir: nonBlank(config?.stateDir) ?? join(homedir(), '.dsh'),
+    /**
+     * 提示词引导（guidance）：注入到每个【新建】外部会话首个 prompt 前缀的一段
+     * 固定指令（ACP 协议无 system-prompt 字段，故以首帧 user 指令块实现）。
+     * 各 acpAgents 条目可用自己的 guidance 覆盖此全局默认；已恢复/续聊的
+     * 会话不注入（保留原会话上下文）。agy 另原生读取工作区 AGENTS.md，
+     * copilot 原生读取 .github/copilot-instructions.md，与本配置互补。
+     */
+    guidance: nonBlank(config?.guidance) ?? '',
   }
   if (!Number.isInteger(settings.toolTimeoutMs) || settings.toolTimeoutMs < 1000) throw new Error('dsh-agent-hub: toolTimeoutMs must be an integer >= 1000')
   if (!Number.isInteger(settings.maxOutputChars) || settings.maxOutputChars < 1000) throw new Error('dsh-agent-hub: maxOutputChars must be an integer >= 1000')
@@ -636,6 +644,7 @@ export async function apply(ctx, config) {
     const initialize = entry.initialize === 'required' || entry.initialize === 'best-effort' ? entry.initialize : undefined
     if (initialize === undefined && entry.initialize !== undefined) drop(`unknown initialize "${entry.initialize}" for "${id}"; using the runtime default`)
     const initializeTimeoutMs = Number.isInteger(entry.initializeTimeoutMs) && entry.initializeTimeoutMs > 0 ? entry.initializeTimeoutMs : undefined
+    const guidance = nonBlank(entry.guidance) ?? undefined
     acpAgentIds.add(id)
     acpAgents.push({
       id,
@@ -645,6 +654,7 @@ export async function apply(ctx, config) {
       ...(framing !== undefined ? { framing } : {}),
       ...(initialize !== undefined ? { initialize } : {}),
       ...(initializeTimeoutMs !== undefined ? { initializeTimeoutMs } : {}),
+      ...(guidance !== undefined ? { guidance } : {}),
     })
   }
 
@@ -848,6 +858,12 @@ export async function apply(ctx, config) {
         if (typeof k === 'string' && k !== '' && typeof v === 'string' && v !== '') acpSessions[k] = v
       }
     }
+    const guidedBackends = {}
+    if (raw.guidedBackends !== null && typeof raw.guidedBackends === 'object' && !Array.isArray(raw.guidedBackends)) {
+      for (const [k, v] of Object.entries(raw.guidedBackends)) {
+        if (typeof k === 'string' && k !== '' && v === true) guidedBackends[k] = true
+      }
+    }
     return {
       owner,
       transport,
@@ -856,6 +872,7 @@ export async function apply(ctx, config) {
       mode: typeof raw.mode === 'string' ? raw.mode : '',
       directConvId: typeof raw.directConvId === 'string' ? raw.directConvId : '',
       acpSessions,
+      guidedBackends,
       cwd: typeof raw.cwd === 'string' ? raw.cwd : '',
       lastNative: normalizeNativeRef(raw.lastNative),
       updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
@@ -924,6 +941,7 @@ export async function apply(ctx, config) {
       mode: '',
       directConvId: sessionConvMap.get(sessionId) ?? '',
       acpSessions: {},
+      guidedBackends: {},
       cwd: '',
       lastNative: null,
       updatedAt: Date.now(),
@@ -938,6 +956,14 @@ export async function apply(ctx, config) {
         else if (v === null || v === '') delete nextAcpSessions[k]
       }
     }
+    const nextGuidedBackends = { ...prev.guidedBackends }
+    if (patch?.guidedBackends !== null && typeof patch?.guidedBackends === 'object' && !Array.isArray(patch.guidedBackends)) {
+      for (const [k, v] of Object.entries(patch.guidedBackends)) {
+        if (typeof k !== 'string' || k === '') continue
+        if (v === true) nextGuidedBackends[k] = true
+        else delete nextGuidedBackends[k]
+      }
+    }
     const nextLastNative = patch?.lastNative !== undefined
       ? (normalizeNativeRef(patch.lastNative) ?? prev.lastNative)
       : prev.lastNative
@@ -949,6 +975,7 @@ export async function apply(ctx, config) {
       mode: typeof patch?.mode === 'string' ? patch.mode.trim() : prev.mode,
       directConvId: typeof patch?.directConvId === 'string' ? patch.directConvId.trim() : prev.directConvId,
       acpSessions: nextAcpSessions,
+      guidedBackends: nextGuidedBackends,
       cwd: typeof patch?.cwd === 'string' && patch.cwd !== '' ? patch.cwd : prev.cwd,
       lastNative: nextLastNative,
       updatedAt: Date.now(),
@@ -1555,6 +1582,142 @@ export async function apply(ctx, config) {
         })
       },
     }), 'dsh-agent-hub: POST /agent-hub/cancel')
+    /**
+     * GET /agent-hub/agy-sessions?sessionId=&cwd=&limit=
+     * Lists agy's saved conversations for the resume picker. Prefers ACP
+     * session/list (carries cwd for workspace filtering); falls back to
+     * `agy conversations list` (no cwd) when the ACP server is unavailable.
+     */
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/agent-hub/agy-sessions',
+      handler: (req, res) => {
+        const rejection = guard(req)
+        if (rejection !== undefined) { res.statusCode = rejection; res.end(); return }
+        if (req.method !== 'GET') { sendJson(res, 405, { error: 'GET only' }); return }
+        ;(async () => {
+          const url = new URL(req.url, 'http://localhost')
+          const sid = (url.searchParams.get('sessionId') ?? '').trim()
+          const cwdParam = (url.searchParams.get('cwd') ?? '').trim()
+          const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') ?? 30) || 30, 100))
+          const cwd = cwdParam !== '' ? cwdParam : (sid !== '' ? resolveSessionCwd(sid) : process.cwd())
+          let sessions = []
+          let source = 'acp'
+          try {
+            const runtime = acpRuntimes.get('antigravity-acp')
+            if (runtime !== undefined) {
+              const conn = await runtime.ensure()
+              const result = await conn.request('session/list', {}, { label: 'session/list', timeoutMs: 30_000 })
+              const rows = Array.isArray(result?.sessions) ? result.sessions : []
+              sessions = rows
+                .map(row => ({
+                  id: String(row?.sessionId ?? ''),
+                  cwd: String(row?.cwd ?? ''),
+                  title: String(row?.title ?? ''),
+                  updatedAt: String(row?.updatedAt ?? ''),
+                }))
+                .filter(row => row.id !== '')
+            }
+          } catch { /* ACP down: fall back to the CLI list below */ }
+          if (sessions.length === 0) {
+            source = 'cli'
+            try {
+              const closed = await runAgy({ executable: settings.cli, args: ['conversations', 'list', '--limit', String(limit)] }, { cwd, signal: undefined })
+              sessions = parseConversations(closed.stdout ?? '')
+                .map(row => ({ id: row.id, cwd: '', title: row.title, updatedAt: row.modified }))
+            } catch (error) {
+              return sendJson(res, 502, { error: `agy conversations list failed: ${error instanceof Error ? error.message : String(error)}` })
+            }
+          }
+          const normalizeCwd = value => String(value ?? '')
+            .replace(/^\//, '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+          const target = normalizeCwd(cwd)
+          const decorated = sessions
+            .map(row => ({ ...row, cwdMatch: target !== '' && normalizeCwd(row.cwd) === target }))
+            .sort((a, b) => (Number(b.cwdMatch) - Number(a.cwdMatch)) || (b.updatedAt > a.updatedAt ? 1 : a.updatedAt < b.updatedAt ? -1 : 0))
+            .slice(0, limit)
+          const binding = sid !== '' ? getSessionBinding(sid) : null
+          sendJson(res, 200, {
+            source,
+            cwd,
+            limit,
+            current: {
+              direct: binding?.directConvId ?? sessionConvMap.get(sid) ?? '',
+              acp: binding?.acpSessions?.['antigravity-acp'] ?? '',
+            },
+            sessions: decorated,
+          })
+        })().catch(error => sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) }))
+      },
+    }), 'dsh-agent-hub: GET /agent-hub/agy-sessions')
+    /**
+     * POST /agent-hub/resume {sessionId, backend, convId}
+     * Binds an existing agy conversation to this DSH session: direct uses
+     * --conversation on the next turn; ACP drops the in-memory session so the
+     * next prompt resumes it via session/load.
+     */
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/agent-hub/resume',
+      handler: (req, res) => {
+        const rejection = guard(req)
+        if (rejection !== undefined) { res.statusCode = rejection; res.end(); return }
+        if (req.method !== 'POST') { sendJson(res, 405, { error: 'POST only' }); return }
+        let body = ''
+        req.setEncoding('utf8')
+        req.on('data', chunk => { body += chunk })
+        req.on('error', () => sendJson(res, 400, { error: 'read failed' }))
+        req.on('end', () => {
+          ;(async () => {
+            try {
+              const payload = JSON.parse(body)
+              const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId.trim() : ''
+              const convId = typeof payload?.convId === 'string' ? payload.convId.trim() : ''
+              const backend = normalizeBackendId(typeof payload?.backend === 'string' ? payload.backend : '')
+              if (sessionId === '') return sendJson(res, 400, { error: 'sessionId is required' })
+              if (convId === '') return sendJson(res, 400, { error: 'convId is required' })
+              if (backend === null || !(backend === 'direct' || backend === 'antigravity-acp' || acpAgentIds.has(backend))) {
+                return sendJson(res, 400, { error: 'backend must be "direct", "antigravity-acp" or a configured acp agent id' })
+              }
+              if (backend === 'direct') {
+                setSessionConv(sessionId, convId)
+              } else {
+                const runtime = acpRuntimes.get(backend)
+                runtime?.resetSession(sessionId)
+                upsertSessionBinding(sessionId, {
+                  owner: backend === 'antigravity-acp' ? 'agy' : backend,
+                  ...(backend === 'antigravity-acp' ? { transport: 'acp' } : {}),
+                  locked: true,
+                  acpSessions: { [backend]: convId },
+                })
+              }
+              sendJson(res, 200, { ok: true, backend, convId, binding: getSessionBinding(sessionId) })
+            } catch {
+              sendJson(res, 400, { error: 'invalid json' })
+            }
+          })()
+        })
+      },
+    }), 'dsh-agent-hub: POST /agent-hub/resume')
+    /**
+     * GET /agent-hub/commands?sessionId=
+     * Slash commands the ACP agent last advertised for this session
+     * (available_commands_update); populated after the first prompt turn.
+     */
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/agent-hub/commands',
+      handler: (req, res) => {
+        const rejection = guard(req)
+        if (rejection !== undefined) { res.statusCode = rejection; res.end(); return }
+        if (req.method !== 'GET') { sendJson(res, 405, { error: 'GET only' }); return }
+        const url = new URL(req.url, 'http://localhost')
+        const sid = (url.searchParams.get('sessionId') ?? '').trim()
+        const runtime = acpRuntimes.get('antigravity-acp')
+        const commands = sid !== '' && runtime !== undefined ? runtime.commandsFor(sid) : []
+        sendJson(res, 200, { commands })
+      },
+    }), 'dsh-agent-hub: GET /agent-hub/commands')
   }
 
   // Prompt guidance is best-effort: an unknown section-order constant or a
@@ -2585,8 +2748,9 @@ export async function apply(ctx, config) {
      * Instantiated for 'antigravity-acp' and every configured agent's
      * `acp-<id>` provider.
      */
-    const makeAcpAdapter = (runtime, providerId, providerLabel) => {
+    const makeAcpAdapter = (runtime, providerId, providerLabel, guidance = '') => {
       const backendId = backendIdOfProvider(providerId)
+      const agentGuidance = nonBlank(guidance) ?? ''
       const modalitiesFor = () => (
         providerId === 'antigravity-acp' || runtime.promptCapabilities?.image === true
           ? ['text', 'image']
@@ -2735,7 +2899,17 @@ export async function apply(ctx, config) {
               acpSessions: { [backendId]: entry.acpSessionId },
             })
           }
-          const promptText = buildPromptFromMessages(options.messages, hasExistingConv, providerId)
+          // 提示词引导：仅对【新建】外部会话的首次 prompt 注入一次
+          // （ACP 无 system-prompt 字段；恢复/续聊会话不注入，保留原上下文）。
+          let guidancePrefix = ''
+          if (!isAux && !hasExistingConv && agentGuidance !== '' && sessionId !== undefined) {
+            const guidedNow = sessionBindings.get(sessionId)?.guidedBackends ?? {}
+            if (guidedNow[backendId] !== true) {
+              guidancePrefix = `[session guidance]\n${agentGuidance}\n\n`
+              upsertSessionBinding(sessionId, { guidedBackends: { [backendId]: true } })
+            }
+          }
+          const promptText = guidancePrefix + buildPromptFromMessages(options.messages, hasExistingConv, providerId)
           const promptBlocks = promptText === '' && imageRefs.length === 0
             ? null
             : await buildAcpPromptBlocks(promptText, imageRefs, options.signal)
@@ -2834,11 +3008,11 @@ export async function apply(ctx, config) {
     }
 
     const adapter = new AntigravityLlmAdapter()
-    const acpAdapter = new (makeAcpAdapter(acpRuntimes.get('antigravity-acp'), 'antigravity-acp', 'Antigravity ACP (agy)'))()
+    const acpAdapter = new (makeAcpAdapter(acpRuntimes.get('antigravity-acp'), 'antigravity-acp', 'Antigravity ACP (agy)', settings.guidance))()
     targetCtx.effect(() => llmService.registerAdapter(['antigravity'], adapter), 'dsh-agent-hub: llm adapter (direct)')
     targetCtx.effect(() => llmService.registerAdapter(['antigravity-acp'], acpAdapter), 'dsh-agent-hub: llm adapter (acp)')
     for (const agent of acpAgents) {
-      const agentAdapter = new (makeAcpAdapter(acpRuntimes.get(agent.id), `acp-${agent.id}`, agent.label))()
+      const agentAdapter = new (makeAcpAdapter(acpRuntimes.get(agent.id), `acp-${agent.id}`, agent.label, agent.guidance ?? settings.guidance))()
       targetCtx.effect(() => llmService.registerAdapter([`acp-${agent.id}`], agentAdapter), `dsh-agent-hub: llm adapter (acp ${agent.id})`)
     }
   }
@@ -2859,6 +3033,8 @@ export async function apply(ctx, config) {
     '  /agy models     — 列出本机 agy 可用模型',
     '  /agy usage      — 查看 Antigravity 账号配额',
     '  /agy status     — 查看当前会话绑定的 agy 会话与配置',
+    '  /agy commands   — 列出 agy 本会话的斜杠命令（ACP 会话首轮后可得）',
+    '  /agy resume [id] — 恢复一条 agy 历史会话（不带 id = 最近一条，等价 agy -c）',
     '  /agy reset      — 重置当前会话的 agy 续聊绑定（下次开启新会话）',
     '  /agy backend    — 查看/设置默认后端（direct 直连 / acp 协议）',
   ].join('\n')
@@ -2926,6 +3102,52 @@ export async function apply(ctx, config) {
               : `ACP：常驻进程型 agent（${prefs.backend}，来自 acpAgents 配置）。在模型选择器中选择对应模型即可整会话使用。`
             : 'direct：每轮一个 agy 进程（成熟回退路径）。在模型选择器中选 "Antigravity" 即可整会话使用。'
           return { kind: 'success', text: `默认后端：${prefs.backend}\n${hint}` }
+        }
+        if (input === 'commands') {
+          const runtime = acpRuntimes.get('antigravity-acp')
+          const commands = typeof sessionId === 'string' && runtime !== undefined
+            ? runtime.commandsFor(sessionId)
+            : []
+          if (commands.length === 0) {
+            return { kind: 'success', text: '暂无斜杠命令清单（agy 在 ACP 会话首轮后才会推送 available_commands_update）。' }
+          }
+          return {
+            kind: 'success',
+            text: commands.map(c => `- ${c.name}${c.description !== '' ? ` — ${c.description}` : ''}`).join('\n'),
+          }
+        }
+        if (input === 'resume' || input.startsWith('resume ')) {
+          const rawId = input.startsWith('resume ') ? input.slice(7).trim() : ''
+          let convId = rawId
+          if (convId === '') {
+            // agy -c semantics: most recently updated conversation.
+            try {
+              const closed = await runAgy({ executable: settings.cli, args: ['conversations', 'list', '--limit', '1'] }, { cwd, signal: invocation.signal })
+              const latest = parseConversations(closed.stdout ?? '')[0]
+              if (latest !== undefined) convId = latest.id
+            } catch { /* fall through with empty id */ }
+          }
+          if (convId === '' || typeof sessionId !== 'string' || sessionId === '') {
+            return { kind: 'error', text: '未找到可恢复的 agy 会话（可先用 /agy status 查看绑定，或在左侧 AGY 面板选择历史会话）。' }
+          }
+          const backend = prefs.backend === 'direct' ? 'direct' : prefs.backend
+          if (backend === 'direct') {
+            setSessionConv(sessionId, convId)
+          } else {
+            const runtime = acpRuntimes.get(backend)
+            if (runtime === undefined) return { kind: 'error', text: `后端 ${backend} 不可用。` }
+            runtime.resetSession(sessionId)
+            upsertSessionBinding(sessionId, {
+              owner: backend === 'antigravity-acp' ? 'agy' : backend,
+              ...(backend === 'antigravity-acp' ? { transport: 'acp' } : {}),
+              locked: true,
+              acpSessions: { [backend]: convId },
+            })
+          }
+          return {
+            kind: 'success',
+            text: `已绑定 agy 会话 ${convId.slice(0, 8)}…（${backend === 'direct' ? '直连 --conversation' : 'ACP session/load'}）。下一轮将恢复该会话上下文。`,
+          }
         }
         if (input === 'reset') {
           const cleared = clearSessionExternalBindings(sessionId)
