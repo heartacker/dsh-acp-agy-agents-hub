@@ -76,7 +76,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 /** Cordis plugin id used by loader diagnostics. */
 export const name = 'tool-agent-hub'
 // Pure helpers exported for tests.
-export { summarizeTurn, parseModels, parseConversations, parseUsage, parseMcp, parseCompact, lastUserText, renderTurn, runAgy, AGY_MODES, AGY_EFFORTS }
+export { summarizeTurn, parseModels, parseConversations, parseUsage, parseMcp, parseCompact, lastUserText, buildPromptFromMessages, lastUserImageRefs, isHubProvider, ownerOfProvider, renderTurn, runAgy, AGY_MODES, AGY_EFFORTS }
 
 /** loader (module importer), tools (registration), systemPrompt (guidance). */
 export const inject = ['loader', 'tools', 'systemPrompt']
@@ -162,6 +162,19 @@ function nonBlank(value) {
  */
 function backendIdOfProvider(providerId) {
   return providerId === 'antigravity-acp' ? 'antigravity-acp' : providerId.replace(/^acp-/, '')
+}
+
+/** Whether an LLM provider id belongs to dsh-agent-hub (external agent takeover). */
+function isHubProvider(providerId) {
+  return typeof providerId === 'string'
+    && (providerId === 'antigravity' || providerId === 'antigravity-acp' || providerId.startsWith('acp-'))
+}
+
+/** Map an LLM provider id to its segmented capsule owner id ('dsh' | 'agy' | <acpId>). */
+function ownerOfProvider(providerId) {
+  if (providerId === 'antigravity' || providerId === 'antigravity-acp') return 'agy'
+  if (typeof providerId === 'string' && providerId.startsWith('acp-') && providerId.length > 4) return providerId.slice(4)
+  return 'dsh'
 }
 
 /** Truncate a string for compact embedding in step summaries. */
@@ -423,6 +436,104 @@ function lastUserText(messages) {
   return undefined
 }
 
+/** Extract trimmed text from one LLM message (string or content-block array). */
+function extractMessageText(message) {
+  if (message === null || message === undefined) return ''
+  if (typeof message.content === 'string') return message.content.trim()
+  if (Array.isArray(message.content)) {
+    return message.content
+      .filter(block => block !== null && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string')
+      .map(block => block.text)
+      .join('\n')
+      .trim()
+  }
+  return ''
+}
+
+/**
+ * Locate the contiguous trailing block of `role: 'user'` messages in an LLM
+ * message list. DSH appends synthetic `role: 'user'` frames (such as
+ * `Time sampled while preparing turn ...` or `[model changed: ...]`) or
+ * queued user inputs after the primary user message; reading only the single
+ * last user message drops both the real prompt and its image attachments once
+ * a session is resumed.
+ */
+function trailingUserRange(messages) {
+  const list = Array.isArray(messages) ? messages : []
+  let end = -1
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i]?.role === 'user') { end = i; break }
+  }
+  if (end === -1) return { list, start: -1, end: -1, messages: [] }
+  let start = end
+  while (start > 0 && list[start - 1]?.role === 'user') start -= 1
+  return { list, start, end, messages: list.slice(start, end + 1) }
+}
+
+function buildPromptFromMessages(messages, hasExistingConv, currentProvider = '') {
+  const { list, start, messages: trailing } = trailingUserRange(messages)
+  const latest = trailing.map(extractMessageText).filter(text => text !== '').join('\n\n')
+  if (start <= 0) return latest
+  if (!hasExistingConv) {
+    // First turn on this agent after switching from another model mid-session: carry a compact prior transcript.
+    const prior = []
+    for (let i = 0; i < start; i++) {
+      const role = list[i]?.role
+      if (role !== 'user' && role !== 'assistant') continue
+      const text = extractMessageText(list[i])
+      if (text !== '') prior.push(`${role}: ${clip(text, 800)}`)
+    }
+    if (prior.length === 0) return latest
+    const context = clip(prior.slice(-8).join('\n\n'), 6000)
+    return `[Prior conversation context]\n${context}\n\n[Current user message]\n${latest}`
+  }
+  if (typeof currentProvider === 'string' && currentProvider !== '') {
+    let lastAssistantIdx = -1
+    for (let i = start - 1; i >= 0; i--) {
+      if (list[i]?.role === 'assistant') { lastAssistantIdx = i; break }
+    }
+    const lastProvider = lastAssistantIdx >= 0 ? list[lastAssistantIdx]?.source?.provider : undefined
+    if (typeof lastProvider === 'string' && lastProvider !== '' && lastProvider !== currentProvider) {
+      let sameProviderIdx = -1
+      for (let i = lastAssistantIdx; i >= 0; i--) {
+        if (list[i]?.role === 'assistant' && list[i]?.source?.provider === currentProvider) {
+          sameProviderIdx = i
+          break
+        }
+      }
+      const delta = []
+      for (let i = sameProviderIdx + 1; i < start; i++) {
+        const role = list[i]?.role
+        if (role !== 'user' && role !== 'assistant') continue
+        const text = extractMessageText(list[i])
+        if (text !== '') delta.push(`${role}: ${clip(text, 800)}`)
+      }
+      if (delta.length > 0) {
+        const context = clip(delta.slice(-8).join('\n\n'), 6000)
+        return `[Turns on another agent since last message]\n${context}\n\n[Current user message]\n${latest}`
+      }
+    }
+  }
+  return latest
+}
+
+/** Image attachment refs across the trailing contiguous user messages, in order. */
+function lastUserImageRefs(messages) {
+  const { messages: trailing } = trailingUserRange(messages)
+  const refs = []
+  for (const message of trailing) {
+    const content = message?.content
+    if (!Array.isArray(content)) continue
+    for (const block of content) {
+      if (block !== null && typeof block === 'object' && block.type === 'image'
+        && block.attachment !== null && typeof block.attachment === 'object') {
+        refs.push(block.attachment)
+      }
+    }
+  }
+  return refs
+}
+
 /** Parse `agy conversations compact [--dry-run]` output: banner, ID rows, backup dir. */
 function parseCompact(text) {
   const value = { matched: 0, on_disk: '', backup_dir: '', dry_run_only: false, conversations: [] }
@@ -551,7 +662,22 @@ export async function apply(ctx, config) {
     if (acpAgentIds.has(trimmed)) return trimmed
     return null
   }
-  const prefs = { backend: 'direct', model: '', effort: '', mode: '', byBackend: {} }
+  const prefs = {
+    backend: 'antigravity-acp',
+    agyTransport: 'acp',
+    lastNative: null,
+    model: '',
+    effort: '',
+    mode: '',
+    byBackend: {},
+  }
+  const normalizeNativeRef = value => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return null
+    const provider = typeof value.provider === 'string' ? value.provider.trim() : ''
+    const model = typeof value.model === 'string' ? value.model.trim() : ''
+    if (provider === '' || model === '' || isHubProvider(provider)) return null
+    return { provider, model }
+  }
   const getBackendPrefs = backendId => {
     const id = normalizeBackendId(backendId) ?? 'direct'
     const existing = prefs.byBackend[id]
@@ -583,6 +709,11 @@ export async function apply(ctx, config) {
     const stored = JSON.parse(readFileSync(PREFS_FILE, 'utf8'))
     const storedBackend = normalizeBackendId(stored?.backend)
     if (storedBackend !== null) prefs.backend = storedBackend
+    if (stored?.agyTransport === 'direct' || stored?.agyTransport === 'acp') {
+      prefs.agyTransport = stored.agyTransport
+    }
+    const storedNative = normalizeNativeRef(stored?.lastNative)
+    if (storedNative !== null) prefs.lastNative = storedNative
     if (stored?.byBackend !== null && typeof stored?.byBackend === 'object' && !Array.isArray(stored.byBackend)) {
       for (const [rawId, entry] of Object.entries(stored.byBackend)) {
         const id = normalizeBackendId(rawId)
@@ -605,7 +736,13 @@ export async function apply(ctx, config) {
       writeFileSync(PREFS_FILE, JSON.stringify(prefs, null, 2))
     } catch { /* best-effort */ }
   }
-  ctx.effect(() => () => { if (prefsTimer !== null) { clearTimeout(prefsTimer); prefsTimer = null } })
+  ctx.effect(() => () => {
+    if (prefsTimer !== null) {
+      clearTimeout(prefsTimer)
+      prefsTimer = null
+      persistPrefs()
+    }
+  })
   const persistPrefsSoon = () => {
     if (prefsTimer !== null) return
     prefsTimer = setTimeout(() => { prefsTimer = null; persistPrefs() }, 250)
@@ -663,29 +800,194 @@ export async function apply(ctx, config) {
       }
     }
   } catch { /* absent or unparsable: start empty */ }
+  const persistSessions = () => {
+    try {
+      mkdirSync(settings.stateDir, { recursive: true })
+      writeFileSync(SESSIONS_FILE, JSON.stringify(Object.fromEntries(sessionConvMap), null, 2))
+    } catch { /* best-effort */ }
+  }
   let sessionsTimer = null
-  ctx.effect(() => () => { if (sessionsTimer !== null) { clearTimeout(sessionsTimer); sessionsTimer = null } })
+  ctx.effect(() => () => {
+    if (sessionsTimer !== null) {
+      clearTimeout(sessionsTimer)
+      sessionsTimer = null
+      persistSessions()
+    }
+  })
   const persistSessionsSoon = () => {
     if (sessionsTimer !== null) return
     sessionsTimer = setTimeout(() => {
       sessionsTimer = null
-      try {
-        mkdirSync(settings.stateDir, { recursive: true })
-        writeFileSync(SESSIONS_FILE, JSON.stringify(Object.fromEntries(sessionConvMap), null, 2))
-      } catch { /* best-effort */ }
+      persistSessions()
     }, 250)
+  }
+
+  /**
+   * Per-session durable takeover bindings (~/.dsh/agent-hub-bindings.json)
+   * so session ownership, lock state, AGY transport, native fallback, and
+   * external session ids (directConvId + acpSessions) survive session
+   * reopens, DSH restarts, and ACP idle process recycling.
+   */
+  const BINDINGS_FILE = join(settings.stateDir, 'agent-hub-bindings.json')
+  const sessionBindings = new Map()
+  const normalizeOwnerId = value => {
+    if (typeof value !== 'string') return null
+    const trimmed = value.trim()
+    if (trimmed === 'dsh' || trimmed === 'native') return 'dsh'
+    if (trimmed === 'agy' || trimmed === 'direct' || trimmed === 'antigravity' || trimmed === 'antigravity-acp' || trimmed === 'acp') return 'agy'
+    if (acpAgentIds.has(trimmed)) return trimmed
+    return null
+  }
+  const normalizeBindingRecord = raw => {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+    const owner = normalizeOwnerId(raw.owner) ?? 'dsh'
+    const transport = raw.transport === 'direct' || raw.transport === 'acp' ? raw.transport : 'acp'
+    const acpSessions = {}
+    if (raw.acpSessions !== null && typeof raw.acpSessions === 'object' && !Array.isArray(raw.acpSessions)) {
+      for (const [k, v] of Object.entries(raw.acpSessions)) {
+        if (typeof k === 'string' && k !== '' && typeof v === 'string' && v !== '') acpSessions[k] = v
+      }
+    }
+    return {
+      owner,
+      transport,
+      locked: raw.locked === true,
+      model: typeof raw.model === 'string' ? raw.model : '',
+      mode: typeof raw.mode === 'string' ? raw.mode : '',
+      directConvId: typeof raw.directConvId === 'string' ? raw.directConvId : '',
+      acpSessions,
+      cwd: typeof raw.cwd === 'string' ? raw.cwd : '',
+      lastNative: normalizeNativeRef(raw.lastNative),
+      updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
+    }
+  }
+  try {
+    const stored = JSON.parse(readFileSync(BINDINGS_FILE, 'utf8'))
+    if (stored !== null && typeof stored === 'object' && !Array.isArray(stored)) {
+      for (const [sid, raw] of Object.entries(stored)) {
+        if (typeof sid !== 'string' || sid === '') continue
+        const rec = normalizeBindingRecord(raw)
+        if (rec !== null) sessionBindings.set(sid, rec)
+      }
+    }
+  } catch { /* absent or unparsable: start empty */ }
+  for (const [sid, convId] of sessionConvMap) {
+    const existing = sessionBindings.get(sid)
+    if (existing === undefined) {
+      sessionBindings.set(sid, {
+        owner: 'agy',
+        transport: 'direct',
+        locked: true,
+        model: '',
+        mode: '',
+        directConvId: convId,
+        acpSessions: {},
+        cwd: '',
+        lastNative: null,
+        updatedAt: Date.now(),
+      })
+    } else if (existing.directConvId === '') {
+      existing.directConvId = convId
+    }
+  }
+  const persistBindings = () => {
+    try {
+      mkdirSync(settings.stateDir, { recursive: true })
+      writeFileSync(BINDINGS_FILE, JSON.stringify(Object.fromEntries(sessionBindings), null, 2))
+    } catch { /* best-effort */ }
+  }
+  let bindingsTimer = null
+  ctx.effect(() => () => {
+    if (bindingsTimer !== null) {
+      clearTimeout(bindingsTimer)
+      bindingsTimer = null
+      persistBindings()
+    }
+  })
+  const persistBindingsSoon = () => {
+    if (bindingsTimer !== null) return
+    bindingsTimer = setTimeout(() => {
+      bindingsTimer = null
+      persistBindings()
+    }, 250)
+  }
+  const getSessionBinding = sessionId => (
+    typeof sessionId === 'string' && sessionId !== '' ? (sessionBindings.get(sessionId) ?? null) : null
+  )
+  const upsertSessionBinding = (sessionId, patch) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return null
+    const prev = sessionBindings.get(sessionId) ?? {
+      owner: 'dsh',
+      transport: prefs.agyTransport === 'direct' ? 'direct' : 'acp',
+      locked: false,
+      model: '',
+      mode: '',
+      directConvId: sessionConvMap.get(sessionId) ?? '',
+      acpSessions: {},
+      cwd: '',
+      lastNative: null,
+      updatedAt: Date.now(),
+    }
+    const nextOwner = patch?.owner !== undefined ? (normalizeOwnerId(patch.owner) ?? prev.owner) : prev.owner
+    const nextTransport = patch?.transport === 'direct' || patch?.transport === 'acp' ? patch.transport : prev.transport
+    const nextAcpSessions = { ...prev.acpSessions }
+    if (patch?.acpSessions !== null && typeof patch?.acpSessions === 'object' && !Array.isArray(patch.acpSessions)) {
+      for (const [k, v] of Object.entries(patch.acpSessions)) {
+        if (typeof k !== 'string' || k === '') continue
+        if (typeof v === 'string' && v !== '') nextAcpSessions[k] = v
+        else if (v === null || v === '') delete nextAcpSessions[k]
+      }
+    }
+    const nextLastNative = patch?.lastNative !== undefined
+      ? (normalizeNativeRef(patch.lastNative) ?? prev.lastNative)
+      : prev.lastNative
+    const next = {
+      owner: nextOwner,
+      transport: nextTransport,
+      locked: patch?.locked !== undefined ? Boolean(patch.locked) : prev.locked,
+      model: typeof patch?.model === 'string' ? patch.model.trim() : prev.model,
+      mode: typeof patch?.mode === 'string' ? patch.mode.trim() : prev.mode,
+      directConvId: typeof patch?.directConvId === 'string' ? patch.directConvId.trim() : prev.directConvId,
+      acpSessions: nextAcpSessions,
+      cwd: typeof patch?.cwd === 'string' && patch.cwd !== '' ? patch.cwd : prev.cwd,
+      lastNative: nextLastNative,
+      updatedAt: Date.now(),
+    }
+    sessionBindings.set(sessionId, next)
+    persistBindingsSoon()
+    return next
   }
   const setSessionConv = (sessionId, conversationId) => {
     if (typeof sessionId !== 'string' || sessionId === '' || typeof conversationId !== 'string' || conversationId === '') return
-    if (sessionConvMap.get(sessionId) === conversationId) return
-    sessionConvMap.set(sessionId, conversationId)
-    persistSessionsSoon()
+    if (sessionConvMap.get(sessionId) !== conversationId) {
+      sessionConvMap.set(sessionId, conversationId)
+      persistSessionsSoon()
+    }
+    upsertSessionBinding(sessionId, { owner: 'agy', transport: 'direct', locked: true, directConvId: conversationId })
   }
   const clearSessionConv = sessionId => {
     if (typeof sessionId !== 'string' || sessionId === '') return false
     const existed = sessionConvMap.delete(sessionId)
     if (existed) persistSessionsSoon()
     return existed
+  }
+  const clearSessionExternalBindings = sessionId => {
+    if (typeof sessionId !== 'string' || sessionId === '') return false
+    const clearedDirect = clearSessionConv(sessionId)
+    let clearedAcp = false
+    for (const rt of acpRuntimes.values()) {
+      if (rt.resetSession(sessionId)) clearedAcp = true
+    }
+    const existing = sessionBindings.get(sessionId)
+    let clearedPersisted = false
+    if (existing !== undefined && (existing.directConvId !== '' || Object.keys(existing.acpSessions).length > 0)) {
+      existing.directConvId = ''
+      existing.acpSessions = {}
+      existing.updatedAt = Date.now()
+      persistBindingsSoon()
+      clearedPersisted = true
+    }
+    return clearedDirect || clearedAcp || clearedPersisted
   }
 
   /**
@@ -891,12 +1193,95 @@ export async function apply(ctx, config) {
       handler: async (req, res) => {
         const rejection = guard(req)
         if (rejection !== undefined) { res.statusCode = rejection; res.end(); return }
+        let sessionId = ''
+        try {
+          sessionId = new URL(req.url ?? '', 'http://127.0.0.1').searchParams.get('sessionId')?.trim() ?? ''
+        } catch { /* ignore malformed url */ }
         const acpBackendIds = ['antigravity-acp', ...acpAgents.map(agent => agent.id)]
         const [directModels, ...acpCatalogs] = await Promise.all([
           getCachedModels().catch(() => []),
           ...acpBackendIds.map(id => getAgentCatalog(id)),
         ])
         const [agyCatalog, ...agentCatalogs] = acpCatalogs
+        const agyDirectModels = directModels.map(m => ({ id: m.id, label: m.label }))
+        const agyDirectModes = [...AGY_MODES].map(id => ({ id, label: id }))
+        const agyAcpModels = agyCatalog.catalog?.models ?? []
+        const agyAcpModes = agyCatalog.catalog?.modes ?? []
+        const agyAcpAvailable = agyCatalog.catalog !== null
+        const agyDirectAvailable = agyDirectModels.length > 0
+        const defaultAgyTransport = (prefs.agyTransport === 'direct' && agyDirectAvailable)
+          ? 'direct'
+          : (agyAcpAvailable ? 'acp' : 'direct')
+
+        const agents = [
+          { id: 'dsh', kind: 'native', label: 'DSH', available: true },
+          {
+            id: 'agy',
+            kind: 'agy',
+            label: 'AGY',
+            available: agyAcpAvailable || agyDirectAvailable,
+            defaultTransport: defaultAgyTransport,
+            transports: {
+              acp: {
+                id: 'antigravity-acp',
+                provider: 'antigravity-acp',
+                available: agyAcpAvailable,
+                error: agyCatalog.error,
+                models: agyAcpModels,
+                modes: agyAcpModes,
+              },
+              direct: {
+                id: 'direct',
+                provider: 'antigravity',
+                available: agyDirectAvailable,
+                error: agyDirectAvailable ? '' : 'agy CLI 未返回模型',
+                models: agyDirectModels,
+                modes: agyDirectModes,
+              },
+            },
+          },
+          ...acpAgents.map((agent, index) => {
+            const catalog = agentCatalogs[index]
+            return {
+              id: agent.id,
+              kind: 'acp',
+              label: agent.label,
+              provider: `acp-${agent.id}`,
+              available: catalog.catalog !== null,
+              error: catalog.error,
+              models: (catalog.catalog?.models ?? []).length > 0
+                ? catalog.catalog.models
+                : [{ id: 'default', label: agent.label }],
+              modes: catalog.catalog?.modes ?? [],
+            }
+          }),
+        ]
+
+        const bindingRecord = getSessionBinding(sessionId)
+        const liveAcp = {}
+        if (sessionId !== '') {
+          for (const [id, rt] of acpRuntimes.entries()) {
+            const s = rt.sessions.get(sessionId)
+            if (s !== undefined) liveAcp[id] = s.acpSessionId
+          }
+        }
+        const binding = bindingRecord !== null
+          ? { ...bindingRecord, liveAcp }
+          : (sessionId !== '' && Object.keys(liveAcp).length > 0
+              ? {
+                  owner: Object.keys(liveAcp).includes('antigravity-acp') ? 'agy' : Object.keys(liveAcp)[0],
+                  transport: 'acp',
+                  locked: true,
+                  model: '',
+                  mode: '',
+                  directConvId: sessionConvMap.get(sessionId) ?? '',
+                  acpSessions: liveAcp,
+                  cwd: '',
+                  lastNative: null,
+                  liveAcp,
+                }
+              : null)
+
         sendJson(res, 200, {
           backends: [
             {
@@ -904,19 +1289,19 @@ export async function apply(ctx, config) {
               kind: 'direct',
               label: 'Antigravity (direct)',
               provider: 'antigravity',
-              available: directModels.length > 0,
-              models: directModels.map(m => ({ id: m.id, label: m.label })),
-              modes: [...AGY_MODES].map(id => ({ id, label: id })),
+              available: agyDirectAvailable,
+              models: agyDirectModels,
+              modes: agyDirectModes,
             },
             {
               id: 'antigravity-acp',
               kind: 'acp',
               label: 'Antigravity (ACP)',
               provider: 'antigravity-acp',
-              available: agyCatalog.catalog !== null,
+              available: agyAcpAvailable,
               error: agyCatalog.error,
-              models: agyCatalog.catalog?.models ?? [],
-              modes: agyCatalog.catalog?.modes ?? [],
+              models: agyAcpModels,
+              modes: agyAcpModes,
             },
             ...acpAgents.map((agent, index) => {
               const catalog = agentCatalogs[index]
@@ -936,6 +1321,8 @@ export async function apply(ctx, config) {
               }
             }),
           ],
+          agents,
+          binding,
           prefs,
           agentInfo: acpRuntimes.get('antigravity-acp')?.agentInfo ?? null,
           permissions: settings.permissions,
@@ -957,12 +1344,69 @@ export async function apply(ctx, config) {
           ;(async () => {
             let request = null
             try { request = JSON.parse(body) } catch { return sendJson(res, 400, { error: 'invalid json' }) }
-            const backend = normalizeBackendId(request?.backend)
-            if (backend === null) return sendJson(res, 400, { error: 'backend must be "direct", "antigravity", "antigravity-acp" or a configured acp agent id' })
+            const sessionId = typeof request?.sessionId === 'string' ? request.sessionId.trim() : ''
+            const lastNativeInput = normalizeNativeRef(request?.lastNative)
+            if (lastNativeInput !== null) {
+              prefs.lastNative = lastNativeInput
+              persistPrefsSoon()
+              if (sessionId !== '') upsertSessionBinding(sessionId, { lastNative: lastNativeInput })
+            }
+
+            const ownerRaw = typeof request?.owner === 'string' ? request.owner.trim() : ''
+            const isNativeSelect = ownerRaw === 'dsh' || ownerRaw === 'native' || request?.backend === 'native'
+            if (isNativeSelect) {
+              const existingBinding = getSessionBinding(sessionId)
+              const requestedProvider = typeof request?.provider === 'string' && !isHubProvider(request.provider.trim())
+                ? request.provider.trim()
+                : ''
+              const requestedModel = typeof request?.model === 'string' ? request.model.trim() : ''
+              const targetNative = (requestedProvider !== '' && requestedModel !== '')
+                ? { provider: requestedProvider, model: requestedModel }
+                : (existingBinding?.lastNative ?? prefs.lastNative)
+              if (targetNative !== null) {
+                prefs.lastNative = targetNative
+                persistPrefsSoon()
+              }
+              let selected = null
+              if (sessionId !== '' && request?.skipSelectModel !== true && targetNative !== null) {
+                const sessionController = typeof ctx.get === 'function' ? ctx.get('sessionController') : undefined
+                if (sessionController === undefined || typeof sessionController.selectModel !== 'function') {
+                  return sendJson(res, 501, { error: 'sessionController unavailable in this host' })
+                }
+                try {
+                  const value = await sessionController.selectModel({
+                    sessionId,
+                    provider: targetNative.provider,
+                    model: targetNative.model,
+                  })
+                  selected = value?.selected ?? targetNative
+                } catch (error) {
+                  return sendJson(res, 502, { error: `selectModel failed: ${error instanceof Error ? error.message : String(error)}` })
+                }
+              }
+              const binding = sessionId !== ''
+                ? upsertSessionBinding(sessionId, {
+                    owner: 'dsh',
+                    ...(targetNative !== null ? { model: targetNative.model, lastNative: targetNative } : {}),
+                  })
+                : null
+              return sendJson(res, 200, { prefs, binding, ...(selected !== null ? { selected } : {}) })
+            }
+
+            let backend = normalizeBackendId(request?.backend)
+            if (backend === null) {
+              if (ownerRaw === 'agy') {
+                backend = request?.transport === 'direct' ? 'direct' : 'antigravity-acp'
+              } else if (ownerRaw !== '' && acpAgentIds.has(ownerRaw)) {
+                backend = ownerRaw
+              }
+            }
+            if (backend === null) {
+              return sendJson(res, 400, { error: 'backend/owner must be "dsh", "agy", "direct", "antigravity-acp" or a configured acp agent id' })
+            }
             const provider = backend === 'direct' ? 'antigravity' : backend === 'antigravity-acp' ? 'antigravity-acp' : `acp-${backend}`
             let model = typeof request?.model === 'string' ? request.model.trim() : ''
             const mode = typeof request?.mode === 'string' ? request.mode.trim() : ''
-            const sessionId = typeof request?.sessionId === 'string' ? request.sessionId : ''
             // Catalog-less agents still need a concrete model id: fall back
             // to 'default' (their only selectable row).
             if (model === '' && backend !== 'direct') {
@@ -972,6 +1416,9 @@ export async function apply(ctx, config) {
               } catch { /* keep empty: the adapter resolves it */ }
             }
             prefs.backend = backend
+            if (backend === 'direct' || backend === 'antigravity-acp') {
+              prefs.agyTransport = backend === 'direct' ? 'direct' : 'acp'
+            }
             updateBackendPrefs(backend, {
               ...(model !== '' ? { model } : {}),
               ...(mode !== '' ? { mode } : {}),
@@ -984,7 +1431,7 @@ export async function apply(ctx, config) {
             }
             // Switch the DSH session's model so the next turn routes through the backend.
             let selected = null
-            if (sessionId !== '') {
+            if (sessionId !== '' && request?.skipSelectModel !== true) {
               const sessionController = typeof ctx.get === 'function' ? ctx.get('sessionController') : undefined
               if (sessionController === undefined || typeof sessionController.selectModel !== 'function') {
                 return sendJson(res, 501, { error: 'sessionController unavailable in this host' })
@@ -1000,11 +1447,114 @@ export async function apply(ctx, config) {
                 return sendJson(res, 502, { error: `selectModel failed: ${error instanceof Error ? error.message : String(error)}` })
               }
             }
-            sendJson(res, 200, { prefs, ...(selected !== null ? { selected } : {}) })
+            const resolvedOwner = ownerOfProvider(provider)
+            const binding = sessionId !== ''
+              ? upsertSessionBinding(sessionId, {
+                  owner: resolvedOwner,
+                  ...(resolvedOwner === 'agy' ? { transport: backend === 'direct' ? 'direct' : 'acp' } : {}),
+                  ...(model !== '' ? { model } : {}),
+                  ...(mode !== '' ? { mode } : {}),
+                })
+              : null
+            sendJson(res, 200, { prefs, binding, ...(selected !== null ? { selected } : {}) })
           })().catch(error => sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) }))
         })
       },
     }), 'dsh-agent-hub: POST /agent-hub/select')
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/agent-hub/binding',
+      handler: (req, res) => {
+        const rejection = guard(req)
+        if (rejection !== undefined) { res.statusCode = rejection; res.end(); return }
+        if (req.method !== 'POST') { sendJson(res, 405, { error: 'POST only' }); return }
+        let body = ''
+        req.setEncoding('utf8')
+        req.on('data', chunk => { body += chunk })
+        req.on('error', () => sendJson(res, 400, { error: 'read failed' }))
+        req.on('end', () => {
+          try {
+            const patch = JSON.parse(body)
+            const sessionId = typeof patch?.sessionId === 'string' ? patch.sessionId.trim() : ''
+            const lastNativeInput = normalizeNativeRef(patch?.lastNative)
+            if (lastNativeInput !== null) {
+              prefs.lastNative = lastNativeInput
+              persistPrefsSoon()
+            }
+            if (patch?.agyTransport === 'direct' || patch?.agyTransport === 'acp') {
+              prefs.agyTransport = patch.agyTransport
+              persistPrefsSoon()
+            }
+            const binding = sessionId !== ''
+              ? upsertSessionBinding(sessionId, {
+                  ...(patch?.owner !== undefined ? { owner: patch.owner } : {}),
+                  ...(patch?.transport === 'direct' || patch?.transport === 'acp' ? { transport: patch.transport } : {}),
+                  ...(typeof patch?.model === 'string' ? { model: patch.model } : {}),
+                  ...(typeof patch?.mode === 'string' ? { mode: patch.mode } : {}),
+                  ...(lastNativeInput !== null ? { lastNative: lastNativeInput } : {}),
+                })
+              : null
+            sendJson(res, 200, { ok: true, prefs, binding })
+          } catch {
+            sendJson(res, 400, { error: 'invalid json' })
+          }
+        })
+      },
+    }), 'dsh-agent-hub: POST /agent-hub/binding')
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/agent-hub/reset',
+      handler: (req, res) => {
+        const rejection = guard(req)
+        if (rejection !== undefined) { res.statusCode = rejection; res.end(); return }
+        if (req.method !== 'POST') { sendJson(res, 405, { error: 'POST only' }); return }
+        let body = ''
+        req.setEncoding('utf8')
+        req.on('data', chunk => { body += chunk })
+        req.on('error', () => sendJson(res, 400, { error: 'read failed' }))
+        req.on('end', () => {
+          try {
+            const payload = JSON.parse(body)
+            const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId.trim() : ''
+            const cleared = clearSessionExternalBindings(sessionId)
+            sendJson(res, 200, { ok: true, cleared, binding: getSessionBinding(sessionId) })
+          } catch {
+            sendJson(res, 400, { error: 'invalid json' })
+          }
+        })
+      },
+    }), 'dsh-agent-hub: POST /agent-hub/reset')
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/agent-hub/cancel',
+      handler: (req, res) => {
+        const rejection = guard(req)
+        if (rejection !== undefined) { res.statusCode = rejection; res.end(); return }
+        if (req.method !== 'POST') { sendJson(res, 405, { error: 'POST only' }); return }
+        let body = ''
+        req.setEncoding('utf8')
+        req.on('data', chunk => { body += chunk })
+        req.on('error', () => sendJson(res, 400, { error: 'read failed' }))
+        req.on('end', () => {
+          try {
+            const payload = JSON.parse(body)
+            const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId.trim() : ''
+            if (sessionId !== '') {
+              try {
+                const sessionController = typeof ctx.get === 'function' ? ctx.get('sessionController') : undefined
+                sessionController?.cancel?.({ sessionId })
+              } catch { /* ignore if idle or unsupported */ }
+              for (const rt of acpRuntimes.values()) {
+                if (rt.sessions.has(sessionId)) rt.notifyCancel(sessionId)
+              }
+            }
+            sendJson(res, 200, { ok: true })
+          } catch {
+            sendJson(res, 400, { error: 'invalid json' })
+          }
+        })
+      },
+    }), 'dsh-agent-hub: POST /agent-hub/cancel')
   }
 
   // Prompt guidance is best-effort: an unknown section-order constant or a
@@ -1710,56 +2260,6 @@ export async function apply(ctx, config) {
   // Native LLM Provider: register 'antigravity' directly into DSH's model picker
   // so users can chat with agy without any intermediary model in the middle.
   // ---------------------------------------------------------------------------
-  const extractMessageText = message => {
-    if (message === null || message === undefined) return ''
-    if (typeof message.content === 'string') return message.content.trim()
-    if (Array.isArray(message.content)) {
-      return message.content
-        .filter(block => block !== null && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string')
-        .map(block => block.text)
-        .join('\n')
-        .trim()
-    }
-    return ''
-  }
-
-  const buildPromptFromMessages = (messages, hasExistingConv) => {
-    const list = Array.isArray(messages) ? messages : []
-    let lastUserIndex = -1
-    for (let i = list.length - 1; i >= 0; i--) {
-      if (list[i]?.role === 'user') { lastUserIndex = i; break }
-    }
-    const latest = lastUserIndex >= 0 ? extractMessageText(list[lastUserIndex]) : ''
-    if (hasExistingConv || lastUserIndex <= 0) return latest
-    // First turn after switching from another model mid-session: carry a compact prior transcript.
-    const prior = []
-    for (let i = 0; i < lastUserIndex; i++) {
-      const role = list[i]?.role
-      if (role !== 'user' && role !== 'assistant') continue
-      const text = extractMessageText(list[i])
-      if (text !== '') prior.push(`${role}: ${clip(text, 800)}`)
-    }
-    if (prior.length === 0) return latest
-    const context = clip(prior.slice(-8).join('\n\n'), 6000)
-    return `[Prior conversation context]\n${context}\n\n[Current user message]\n${latest}`
-  }
-
-  /** Image attachment refs of the LAST user message, in order. */
-  const lastUserImageRefs = messages => {
-    const list = Array.isArray(messages) ? messages : []
-    let lastUserIndex = -1
-    for (let i = list.length - 1; i >= 0; i--) {
-      if (list[i]?.role === 'user') { lastUserIndex = i; break }
-    }
-    if (lastUserIndex === -1) return []
-    const content = list[lastUserIndex]?.content
-    if (!Array.isArray(content)) return []
-    return content
-      .filter(block => block !== null && typeof block === 'object' && block.type === 'image'
-        && block.attachment !== null && typeof block.attachment === 'object')
-      .map(block => block.attachment)
-  }
-
   /**
    * Build the ACP prompt content blocks with real image passthrough: agy
    * declared promptCapabilities.image in initialize, so images travel as
@@ -1884,8 +2384,10 @@ export async function apply(ctx, config) {
       async *stream(options) {
         const isAux = options.purpose !== undefined && options.purpose !== 'agent-loop'
         const sessionId = typeof options.sessionId === 'string' && options.sessionId !== '' ? options.sessionId : undefined
-        const existingConvId = !isAux && sessionId !== undefined ? sessionConvMap.get(sessionId) : undefined
-        let prompt = buildPromptFromMessages(options.messages, existingConvId !== undefined)
+        const existingConvId = !isAux && sessionId !== undefined
+          ? (nonBlank(sessionBindings.get(sessionId)?.directConvId) ?? sessionConvMap.get(sessionId))
+          : undefined
+        let prompt = buildPromptFromMessages(options.messages, existingConvId !== undefined, 'antigravity')
         // No image transport in print mode: mention host paths so agy's own
         // file tools can pick the images up.
         if (!isAux) {
@@ -1914,6 +2416,15 @@ export async function apply(ctx, config) {
         }
 
         const cwd = resolveSessionCwd(sessionId)
+        if (!isAux && sessionId !== undefined) {
+          upsertSessionBinding(sessionId, {
+            owner: 'agy',
+            transport: 'direct',
+            locked: true,
+            ...(modelArg !== undefined ? { model: modelArg } : {}),
+            cwd,
+          })
+        }
         const liveAgent = resolveSessionAgent(sessionId)
         let gate = { installed: false, restore: () => {} }
         let hookToken = null
@@ -2151,17 +2662,12 @@ export async function apply(ctx, config) {
         const sessionId = typeof options.sessionId === 'string' && options.sessionId !== '' ? options.sessionId : undefined
         const key = isAux ? `dsh-agent-hub:aux:${randomUUID()}` : (sessionId ?? 'dsh-agent-hub:anonymous')
         const cwd = resolveSessionCwd(sessionId)
-        const existingSession = !isAux && runtime.sessions.has(key)
-        const promptText = buildPromptFromMessages(options.messages, existingSession)
-        // Image passthrough: attach the last user message's images as real ACP
-        // image blocks (agy declared promptCapabilities.image); host-path text
-        // mentions remain the fallback when bytes are unavailable.
+        const wasInMemory = !isAux && runtime.sessions.has(key)
+        const persistedAcpId = !isAux && sessionId !== undefined
+          ? sessionBindings.get(sessionId)?.acpSessions?.[backendId]
+          : undefined
         const imageRefs = isAux ? [] : lastUserImageRefs(options.messages)
-        const promptBlocks = promptText === '' && imageRefs.length === 0
-          ? null
-          : await buildAcpPromptBlocks(promptText, imageRefs, options.signal)
-
-        if (promptBlocks === null) {
+        if (buildPromptFromMessages(options.messages, true) === '' && imageRefs.length === 0) {
           yield { type: 'block-start', index: 0, blockType: 'text' }
           yield { type: 'block-end', index: 0, block: { type: 'text', text: '' } }
           yield { type: 'finish', reason: { kind: 'stop' } }
@@ -2169,6 +2675,7 @@ export async function apply(ctx, config) {
         }
 
         const backendPrefs = getBackendPrefs(backendId)
+        const resolvedModel = nonBlank(options.model) ?? nonBlank(backendPrefs.model)
         let nextIndex = 0
         let activeBlock = null
         let emittedAnyText = false
@@ -2208,10 +2715,42 @@ export async function apply(ctx, config) {
         let done = null
         let entry = null
         try {
-          // Ensure the session exists, then align its model/mode with the pick.
-          entry = await runtime.session(key, cwd)
+          // Ensure the session exists (resuming persisted ACP session when possible), then align model/mode.
+          entry = await runtime.session(
+            key,
+            cwd,
+            !isAux && typeof persistedAcpId === 'string' && persistedAcpId !== ''
+              ? { resumeSessionId: persistedAcpId }
+              : undefined,
+          )
+          const hasExistingConv = !isAux && (wasInMemory || entry.resumed === true)
+          if (!isAux && sessionId !== undefined) {
+            const owner = backendId === 'antigravity-acp' ? 'agy' : backendId
+            upsertSessionBinding(sessionId, {
+              owner,
+              ...(owner === 'agy' ? { transport: 'acp' } : {}),
+              locked: true,
+              ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
+              cwd,
+              acpSessions: { [backendId]: entry.acpSessionId },
+            })
+          }
+          const promptText = buildPromptFromMessages(options.messages, hasExistingConv, providerId)
+          const promptBlocks = promptText === '' && imageRefs.length === 0
+            ? null
+            : await buildAcpPromptBlocks(promptText, imageRefs, options.signal)
+          if (promptBlocks === null) {
+            yield* closeActiveBlock()
+            yield { type: 'block-start', index: nextIndex++, blockType: 'text' }
+            yield { type: 'block-end', index: nextIndex - 1, block: { type: 'text', text: '' } }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+            return
+          }
+          if (!isAux && entry.recreatedFrom !== '' && !hasExistingConv) {
+            yield* emitReasoning('[已重新建立外部会话并带入近期上下文]\n')
+          }
           await runtime.applyConfig(key, {
-            model: nonBlank(options.model) ?? nonBlank(backendPrefs.model),
+            model: resolvedModel,
             mode: isAux ? 'plan' : nonBlank(backendPrefs.mode),
           })
 
@@ -2389,16 +2928,10 @@ export async function apply(ctx, config) {
           return { kind: 'success', text: `默认后端：${prefs.backend}\n${hint}` }
         }
         if (input === 'reset') {
-          const clearedDirect = clearSessionConv(sessionId)
-          let clearedAcp = false
-          if (typeof sessionId === 'string' && sessionId !== '') {
-            for (const rt of acpRuntimes.values()) {
-              if (rt.resetSession(sessionId)) clearedAcp = true
-            }
-          }
+          const cleared = clearSessionExternalBindings(sessionId)
           return {
             kind: 'success',
-            text: (clearedDirect || clearedAcp)
+            text: cleared
               ? '已清除当前会话的 agy / ACP 续聊绑定，下次 /agy 或切到对应模型将开启新会话。'
               : '当前会话尚未绑定 agy / ACP 会话。',
           }

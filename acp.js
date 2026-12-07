@@ -295,6 +295,10 @@ export class AcpRuntime {
     this.sessions = new Map()
     /** acpSessionId → key */
     this.byAcpId = new Map()
+    /** acpSessionId currently running session/load (suppresses history replay notifications). */
+    this.loadingSessions = new Set()
+    /** Last non-empty catalog observed on this runtime for session/load fallback. */
+    this.lastCatalog = null
     /** key → AbortSignal of the prompt currently running for that key */
     this.activeSignals = new Map()
     /** key → tail Promise for serializing prompt() calls per session key */
@@ -326,6 +330,7 @@ export class AcpRuntime {
         this.promptCapabilities = null
         this.sessions.clear()
         this.byAcpId.clear()
+        this.loadingSessions.clear()
         this.stopIdleMonitor()
         conn.kill()
       }
@@ -411,11 +416,13 @@ export class AcpRuntime {
     }
     this.sessions.clear()
     this.byAcpId.clear()
+    this.loadingSessions.clear()
     this.log('warn', 'connection closed; session registry cleared')
   }
 
   handleNotification(connection, message) {
     const params = message.params ?? {}
+    if (typeof params.sessionId === 'string' && this.loadingSessions.has(params.sessionId)) return
     const key = this.byAcpId.get(params.sessionId)
     if (key === undefined) return
     const update = params.update ?? params
@@ -482,37 +489,78 @@ export class AcpRuntime {
     }
   }
 
-  /** Create (or return existing) an ACP session for a caller key. */
-  async session(key, cwd) {
+  parseCatalog(result, fallbackCatalog = null) {
+    const models = Array.isArray(result?.models?.availableModels)
+      ? result.models.availableModels
+          .filter(m => typeof m?.modelId === 'string' && m.modelId !== '')
+          .map(m => ({ id: m.modelId, label: typeof m.name === 'string' && m.name !== '' ? m.name : m.modelId }))
+      : (fallbackCatalog?.models ?? [])
+    const modes = Array.isArray(result?.modes?.availableModes)
+      ? result.modes.availableModes
+          .filter(m => typeof m?.id === 'string' && m.id !== '')
+          .map(m => ({ id: m.id, label: typeof m?.name === 'string' && m?.name !== '' ? m.name : m.id, description: typeof m?.description === 'string' ? m.description : '' }))
+      : (fallbackCatalog?.modes ?? [])
+    const catalog = {
+      models,
+      currentModelId: typeof result?.models?.currentModelId === 'string' ? result.models.currentModelId : (fallbackCatalog?.currentModelId ?? ''),
+      modes,
+      currentModeId: typeof result?.modes?.currentModeId === 'string' ? result.modes.currentModeId : (fallbackCatalog?.currentModeId ?? ''),
+      configOptions: Array.isArray(result?.configOptions) ? result.configOptions : (fallbackCatalog?.configOptions ?? []),
+    }
+    if (models.length > 0 || modes.length > 0) this.lastCatalog = catalog
+    return catalog
+  }
+
+  /** Create (or return existing, or resume via session/load) an ACP session for a caller key. */
+  async session(key, cwd, options = {}) {
     await this.ensure()
     const existing = this.sessions.get(key)
     if (existing !== undefined) return existing
+    const effectiveCwd = cwd ?? process.cwd()
+    const resumeSessionId = typeof options?.resumeSessionId === 'string' && options.resumeSessionId.trim() !== ''
+      ? options.resumeSessionId.trim()
+      : ''
+    if (resumeSessionId !== '' && this.agentCapabilities?.loadSession === true) {
+      this.loadingSessions.add(resumeSessionId)
+      try {
+        const loaded = await this.connection.request('session/load', {
+          sessionId: resumeSessionId,
+          cwd: effectiveCwd,
+          mcpServers: [],
+        }, { label: 'session/load', timeoutMs: 60_000 })
+        const catalog = this.parseCatalog(loaded, this.lastCatalog)
+        const entry = {
+          acpSessionId: resumeSessionId,
+          cwd: effectiveCwd,
+          appliedModel: typeof loaded?.models?.currentModelId === 'string' ? loaded.models.currentModelId : '',
+          appliedMode: typeof loaded?.modes?.currentModeId === 'string' ? loaded.modes.currentModeId : '',
+          catalog,
+          resumed: true,
+          recreatedFrom: '',
+        }
+        this.sessions.set(key, entry)
+        this.byAcpId.set(resumeSessionId, key)
+        return entry
+      } catch (error) {
+        this.log('warn', `session/load ${resumeSessionId} failed, falling back to session/new: ${error instanceof Error ? error.message : String(error)}`)
+      } finally {
+        this.loadingSessions.delete(resumeSessionId)
+      }
+    }
     const result = await this.connection.request('session/new', {
-      cwd: cwd ?? process.cwd(),
+      cwd: effectiveCwd,
       mcpServers: [],
     }, { label: 'session/new', timeoutMs: 120_000 })
     const acpSessionId = String(result?.sessionId ?? '')
     if (acpSessionId === '') throw new Error('dsh-agent-hub: session/new returned no sessionId')
     const entry = {
       acpSessionId,
-      cwd: cwd ?? process.cwd(),
+      cwd: effectiveCwd,
       appliedModel: typeof result?.models?.currentModelId === 'string' ? result.models.currentModelId : '',
       appliedMode: typeof result?.modes?.currentModeId === 'string' ? result.modes.currentModeId : '',
-      catalog: {
-        models: Array.isArray(result?.models?.availableModels)
-          ? result.models.availableModels
-              .filter(m => typeof m?.modelId === 'string' && m.modelId !== '')
-              .map(m => ({ id: m.modelId, label: typeof m.name === 'string' && m.name !== '' ? m.name : m.modelId }))
-          : [],
-        currentModelId: typeof result?.models?.currentModelId === 'string' ? result.models.currentModelId : '',
-        modes: Array.isArray(result?.modes?.availableModes)
-          ? result.modes.availableModes
-              .filter(m => typeof m?.id === 'string' && m.id !== '')
-              .map(m => ({ id: m.id, label: typeof m?.name === 'string' && m.name !== '' ? m.name : m.id, description: typeof m?.description === 'string' ? m.description : '' }))
-          : [],
-        currentModeId: typeof result?.modes?.currentModeId === 'string' ? result.modes.currentModeId : '',
-        configOptions: Array.isArray(result?.configOptions) ? result.configOptions : [],
-      },
+      catalog: this.parseCatalog(result),
+      resumed: false,
+      recreatedFrom: resumeSessionId,
     }
     this.sessions.set(key, entry)
     this.byAcpId.set(acpSessionId, key)
@@ -732,6 +780,7 @@ export class AcpRuntime {
     this.promptCapabilities = null
     this.sessions.clear()
     this.byAcpId.clear()
+    this.loadingSessions.clear()
     this.sessionQueues.clear()
   }
 }
