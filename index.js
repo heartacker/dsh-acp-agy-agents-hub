@@ -741,7 +741,7 @@ export async function apply(ctx, config) {
   const mountAcpRuntime = (backendId, runtimeOptions) => {
     const runtime = new AcpRuntime({
       logger: ctx.logger,
-      permissionBroker: settings.permissions === 'ask' ? makeAcpPermissionBroker(backendId) : null,
+      permissionBroker: settings.permissions === 'ask' ? makeAcpPermissionBroker(backendId) : () => 'allow',
       ...runtimeOptions,
     })
     acpRuntimes.set(backendId, runtime)

@@ -21,12 +21,12 @@
     - id: tool-agent-hub
       name: 'dsh-acp-agy-agents-hub'
       config:
-        permissions: ask    # 每个 agy 工具调用（直连与 ACP）走 DSH 审批；改回 skip = 全放行
-        # 额外 ACP agent 示例：GitHub Copilot CLI（这台机器已实测装好）。
-        acpAgents:
-          - id: copilot
-            label: GitHub Copilot
-            command: copilot.cmd
-            args: ['--acp']
-            framing: ndjson          # 行分帧（agy acp 走默认 lsp Content-Length 分帧）
-            initialize: best-effort  # initialize 失败时不让该后端整体不可用
+        permissions: skip   # skip = 全放行（配合宿主 never-ask 审批策略）；改回 ask = 每个 agy 工具调用走 DSH 审批
+        # 额外 ACP agent 示例：按需取消注释并填上本机已安装的 ACP CLI。
+        # acpAgents:
+        #   - id: copilot
+        #     label: GitHub Copilot
+        #     command: copilot.exe
+        #     args: ['--acp']
+        #     framing: ndjson          # 行分帧（agy acp 走默认 lsp Content-Length 分帧）
+        #     initialize: best-effort  # initialize 失败时不让该后端整体不可用
