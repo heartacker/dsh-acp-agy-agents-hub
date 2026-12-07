@@ -190,15 +190,13 @@ dsh plugin add dsh-acp-agy-agents-hub
 
 ## 🙏 打赏
 
-如果这个插件帮到了你，欢迎请作者喝杯咖啡：
+> [!TIP]
+> 开源靠爱发电，也可以靠投喂 —— 一点 token、一杯咖啡，都会变成下一行代码。
 
-<p align="center">
-  <img src="docs/sponsor-qr.png" width="240" alt="打赏二维码（GitHub Sponsors）" />
-</p>
-
-<p align="center">扫码或访问 <a href="https://github.com/sponsors/heartacker">GitHub Sponsors</a> 赞助作者</p>
-
-> 微信 / 支付宝收款码可放入 `docs/` 目录后在此替换展示。
+| ⚡ 买点 token · 让 AI 写得更 6 | ☕ 请喝杯咖啡 · 给作者提提神 | 🌟 GitHub Sponsors |
+| :---: | :---: | :---: |
+| ![微信收款码 · 给 AI 买 token](docs/sponsor-wechat.png) | ![支付宝收款码 · 请作者喝咖啡](docs/sponsor-alipay.png) | ![GitHub Sponsors](docs/sponsor-qr.png) |
+| 微信扫一扫 | 支付宝扫一扫 | 访问 [sponsors/heartacker](https://github.com/sponsors/heartacker) |
 
 ## License
 
