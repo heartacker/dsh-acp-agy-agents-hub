@@ -1,0 +1,32 @@
+# dsh-agent-hub: unified agent bridge — Google Antigravity via direct CLI
+# AND ACP (agy acp --stdio), plus the composer agent selector.
+#
+# Registers one root-level model-facing bundle (same layer the shipped
+# tool-pwsh / tool-fs rows live in):
+#   - tools: antigravity, antigravity_models, antigravity_conversations,
+#     antigravity_usage, antigravity_mcp, antigravity_conversation_compact
+#   - LLM providers: antigravity (direct) + antigravity-acp (ACP runtime)
+#     + one `acp-<id>` provider per acpAgents entry below
+#   - /agy slash command, composer agent selector (client half)
+#
+# Requires the `agy` CLI on PATH and signed in (https://antigravity.google).
+# Per-turn options (CLI path, timeouts, caps, permission mode) live here.
+# acpAgents bridges extra ACP stdio agents: each entry
+# {id, label?, command, args?[], framing?('lsp'|'ndjson'),
+# initialize?('required'|'best-effort'), initializeTimeoutMs?} becomes one
+# picker backend + long-lived runtime + LLM provider `acp-<id>` (id must
+# match /^[a-z0-9-]{1,32}$/ and must not shadow direct / antigravity /
+# antigravity-acp; invalid entries are dropped with a warning).
+- insert:
+    - id: tool-agent-hub
+      name: 'dsh-acp-agy-agents-hub'
+      config:
+        permissions: ask    # 每个 agy 工具调用（直连与 ACP）走 DSH 审批；改回 skip = 全放行
+        # 额外 ACP agent 示例：GitHub Copilot CLI（这台机器已实测装好）。
+        acpAgents:
+          - id: copilot
+            label: GitHub Copilot
+            command: copilot.cmd
+            args: ['--acp']
+            framing: ndjson          # 行分帧（agy acp 走默认 lsp Content-Length 分帧）
+            initialize: best-effort  # initialize 失败时不让该后端整体不可用

@@ -1,0 +1,739 @@
+/**
+ * dsh-agent-hub — ACP (Agent Client Protocol) client runtime.
+ *
+ * Speaks `agy acp --stdio` (and any ACP-compatible stdio agent): one
+ * long-lived child process, JSON-RPC 2.0 with LSP-style Content-Length
+ * framing. Every wire shape below was captured live against
+ * `agy acp` (Antigravity ACP Server 1.5.22) — the tolerant parsing keeps
+ * us alive across agy self-updates:
+ *
+ *   initialize                → {protocolVersion, agentCapabilities, agentInfo, authMethods}
+ *   session/new {cwd}         → {sessionId, models:{availableModels,currentModelId},
+ *                                modes:{availableModes,currentModeId}, configOptions,
+ *                                _meta.antigravity.tier}
+ *   session/set_model         → {}   (Antigravity extension; modelId may carry an
+ *                                      effort suffix, e.g. gemini-4-neon-high)
+ *   session/set_mode          → {}   (ACP spec; modeId from modes.availableModes)
+ *   session/prompt            → {stopReason:'end_turn'|…, usage:{…Tokens}} — the
+ *                                stop lands in the RESPONSE, agy sends no separate
+ *                                stop notification.
+ *   session/update (notify)   → agent_message_chunk | tool_call | tool_call_update |
+ *                                usage_update {used,size} | session_info_update {title} |
+ *                                available_commands_update
+ *   session/request_permission→ server→client request; params.options is a FLAT array
+ *                                [{optionId,name,kind:'allow_once'|'reject_once'}]
+ *                                (diverges from the spec's nested shape).
+ *   session/cancel (notify)   → best-effort abort of the active prompt.
+ *   session/list              → {sessions:[{sessionId,cwd,title,updatedAt}]}
+ *
+ * Permission answers echo the option object verbatim ({outcome:'selected',
+ * option:<full option>}); cancellation answers {outcome:{outcome:'cancelled'}}
+ * which agy treats as a deny.
+ *
+ * GitHub Copilot CLI (`copilot --acp`) reuses this runtime via two options
+ * (wire facts captured in .dsh-debug/probe-copilot-acp2.mjs):
+ *   framing:'ndjson'         — one JSON object per \n-terminated line, both
+ *                              directions. Copilot ignores LSP frames and
+ *                              agy ignores bare lines, so framing is a
+ *                              per-connection choice.
+ *   initialize:'best-effort' — defensive mode: copilot DOES answer
+ *                              initialize (~830ms, Copilot 1.0.119) as long
+ *                              as the stream is pure NDJSON from byte zero
+ *                              (an LSP frame without a trailing newline
+ *                              wedges its line reader — that artifact caused
+ *                              the earlier "never answers" misread). Should
+ *                              the response be slow or absent across
+ *                              versions, best-effort times out
+ *                              (initializeTimeoutMs, 8s default), logs one
+ *                              warn, and treats the link as ready. Copilot's
+ *                              session/new result carries configOptions
+ *                              (mode/allow_all/…) and no models field.
+ *
+ * Windows npm shims: executables ending in .cmd/.bat (copilot.cmd) cannot be
+ * spawned directly — start() routes them through `cmd.exe /d /s /c`.
+ */
+
+import { spawn } from 'node:child_process'
+
+/** Idle grace before disposing a connection nobody has used (ms). */
+const IDLE_DISPOSE_MS = 10 * 60_000
+/** Request timeout for one JSON-RPC call (ms). session/prompt is exempt. */
+const REQUEST_TIMEOUT_MS = 60_000
+
+/**
+ * One ACP child process with framing codec and pending-request table.
+ * Never constructed directly — AcpRuntime.ensure() owns the lifecycle.
+ */
+class AcpConnection {
+  constructor(executable, args, spawnCwd, onNotification, onServerRequest, onClosed, framing = 'lsp') {
+    this.executable = executable
+    this.args = args
+    this.spawnCwd = spawnCwd
+    /** 'lsp' (Content-Length) | 'ndjson' (newline-delimited JSON). */
+    this.framing = framing === 'ndjson' ? 'ndjson' : 'lsp'
+    /** Windows npm shim (.cmd/.bat) → must spawn through cmd.exe, see start(). */
+    this.cmdShim = /\.(cmd|bat)$/i.test(executable)
+    this.onNotification = onNotification
+    this.onServerRequest = onServerRequest
+    this.onClosed = onClosed
+    this.child = null
+    this.nextId = 1
+    this.pending = new Map()
+    this.rxBuffer = Buffer.alloc(0)
+    this.dead = false
+    this.stderrTail = ''
+    this.lastUsedAt = Date.now()
+  }
+
+  get alive() {
+    return !this.dead && this.child !== null && this.child.exitCode === null
+  }
+
+  start() {
+    // Windows npm installs agents as .cmd/.bat shims that CreateProcess
+    // cannot execute directly — wrap them in cmd.exe (/d skips AutoRun
+    // batch hooks, /s keeps argument quoting sane). Plain executables
+    // ('agy', '*.exe') spawn exactly as before.
+    const spawnOptions = {
+      cwd: this.spawnCwd,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    }
+    this.child = this.cmdShim
+      ? spawn(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', this.executable, ...this.args], spawnOptions)
+      : spawn(this.executable, this.args, spawnOptions)
+    // Raw byte chunks: framing must stay in byte space (see feed()).
+    this.child.stdout.on('data', chunk => this.feed(chunk))
+    this.child.stderr.setEncoding('utf8')
+    this.child.stderr.on('data', chunk => {
+      this.stderrTail = (this.stderrTail + chunk).slice(-2000)
+    })
+    this.child.on('error', error => this.die(error))
+    this.child.on('close', code => this.die(new Error(`${this.executable} exited with code ${code}`)))
+  }
+
+  feed(chunk) {
+    // Frame in BYTE space in BOTH modes: Content-Length counts bytes, and
+    // NDJSON splits on 0x0a; bodies carry multibyte UTF-8 (agy's command
+    // descriptions include CJK text), so character-based slicing desyncs
+    // the stream. UTF-8 never embeds 0x0a inside a multibyte sequence, so
+    // the newline splitter is byte-safe as well.
+    this.rxBuffer = Buffer.concat([this.rxBuffer, chunk])
+    if (this.framing === 'ndjson') {
+      while (true) {
+        const newline = this.rxBuffer.indexOf(0x0a)
+        if (newline === -1) return
+        const line = this.rxBuffer.subarray(0, newline).toString('utf8').trim()
+        this.rxBuffer = this.rxBuffer.subarray(newline + 1)
+        if (line === '') continue
+        let message = null
+        try {
+          message = JSON.parse(line)
+        } catch {
+          continue // tolerant: skip unparsable lines (banners, progress, …)
+        }
+        this.dispatch(message)
+      }
+    }
+    while (true) {
+      const headerEnd = this.rxBuffer.indexOf('\r\n\r\n')
+      if (headerEnd === -1) return
+      const header = this.rxBuffer.subarray(0, headerEnd).toString('latin1')
+      const match = /Content-Length:\s*(\d+)/i.exec(header)
+      if (match === null) {
+        // Unframed garbage: drop the header block and continue scanning.
+        this.rxBuffer = this.rxBuffer.subarray(headerEnd + 4)
+        continue
+      }
+      const length = Number(match[1])
+      if (this.rxBuffer.length < headerEnd + 4 + length) return
+      const body = this.rxBuffer.subarray(headerEnd + 4, headerEnd + 4 + length).toString('utf8')
+      this.rxBuffer = this.rxBuffer.subarray(headerEnd + 4 + length)
+      let message = null
+      try {
+        message = JSON.parse(body)
+      } catch {
+        continue // tolerant: skip unparsable frames
+      }
+      this.dispatch(message)
+    }
+  }
+
+  dispatch(message) {
+    this.lastUsedAt = Date.now()
+    if (message.method !== undefined) {
+      if (message.id !== undefined) {
+        this.onServerRequest(this, message) // server → client request
+      } else {
+        this.onNotification(this, message) // notification
+      }
+      return
+    }
+    const waiter = this.pending.get(message.id)
+    if (waiter === undefined) return
+    this.pending.delete(message.id)
+    if (waiter.timer !== null) clearTimeout(waiter.timer)
+    if (message.error !== undefined) waiter.reject(new AcpMethodError(message.error, `ACP ${waiter.label} failed`))
+    else waiter.resolve(message.result)
+  }
+
+  send(message) {
+    if (!this.alive) throw new Error('dsh-agent-hub: ACP connection is not alive')
+    const body = JSON.stringify(message)
+    this.child.stdin.write(
+      this.framing === 'ndjson'
+        ? `${body}\n`
+        : `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
+    )
+    this.lastUsedAt = Date.now()
+  }
+
+  /** Fire one JSON-RPC request. `timeoutMs: 0` disables the timeout (session/prompt). */
+  request(method, params, { label = method, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+    const id = this.nextId++
+    return new Promise((resolve, reject) => {
+      const timer = timeoutMs > 0
+        ? setTimeout(() => {
+            this.pending.delete(id)
+            reject(new Error(`dsh-agent-hub: ACP ${label} timed out after ${timeoutMs}ms`))
+          }, timeoutMs)
+        : null
+      this.pending.set(id, {
+        label,
+        resolve,
+        reject,
+        timer,
+      })
+      try {
+        this.send({ jsonrpc: '2.0', id, method, params })
+      } catch (error) {
+        this.pending.delete(id)
+        if (timer !== null) clearTimeout(timer)
+        reject(error)
+      }
+    })
+  }
+
+  notify(method, params) {
+    try {
+      this.send({ jsonrpc: '2.0', method, params })
+    } catch { /* best-effort notification */ }
+  }
+
+  die(error) {
+    if (this.dead) return
+    this.dead = true
+    for (const waiter of this.pending.values()) {
+      if (waiter.timer !== null) clearTimeout(waiter.timer)
+      waiter.reject(new Error(`dsh-agent-hub: ACP connection lost: ${error instanceof Error ? error.message : String(error)}`))
+    }
+    this.pending.clear()
+    this.onClosed(this, error)
+  }
+
+  kill() {
+    this.dead = true
+    for (const waiter of this.pending.values()) {
+      if (waiter.timer !== null) clearTimeout(waiter.timer)
+      waiter.reject(new Error('dsh-agent-hub: ACP connection killed'))
+    }
+    this.pending.clear()
+    if (this.child !== null && this.cmdShim && typeof this.child.pid === 'number') {
+      // cmd.exe shim: the real agent is a GRANDCHILD of the wrapper, so
+      // killing the wrapper alone orphans it — tear down the whole tree.
+      try {
+        spawn('taskkill', ['/pid', String(this.child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+      } catch { /* best effort */ }
+    }
+    try { this.child?.kill() } catch { /* already gone */ }
+  }
+}
+
+/** JSON-RPC error from the agent, keeps code/message/data for callers. */
+export class AcpMethodError extends Error {
+  constructor(rpcError, prefix) {
+    super(`${prefix}: ${JSON.stringify(rpcError)}`)
+    this.rpcError = rpcError
+    this.code = rpcError?.code
+  }
+}
+
+/**
+ * Tolerant content extraction: agy sends agent_message_chunk.content as a
+ * SINGLE ContentBlock while the ACP spec says array. Accept both.
+ */
+export function chunkText(content) {
+  const blocks = Array.isArray(content) ? content : content !== null && typeof content === 'object' ? [content] : []
+  return blocks
+    .filter(block => block !== null && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text)
+    .join('')
+}
+
+/**
+ * Session registry + shared connection owner. One AcpRuntime per plugin
+ * instance manages one agent process; sessions are keyed by the caller's
+ * stable key (DSH SessionId).
+ */
+export class AcpRuntime {
+  constructor(options) {
+    this.executable = options.executable
+    this.spawnArgs = options.spawnArgs ?? ['acp', '--stdio']
+    this.spawnCwd = options.spawnCwd ?? process.cwd()
+    /** Wire framing passed through to AcpConnection: 'lsp' (agy) | 'ndjson' (Copilot CLI). */
+    this.framing = options.framing === 'ndjson' ? 'ndjson' : 'lsp'
+    /** 'required': initialize must answer (agy). 'best-effort': timeout/failure → warn + ready. */
+    this.initializeMode = options.initialize === 'best-effort' ? 'best-effort' : 'required'
+    this.initializeTimeoutMs = options.initializeTimeoutMs
+      ?? (this.initializeMode === 'best-effort' ? 8_000 : 120_000)
+    this.logger = options.logger
+    this.onSessionUpdate = options.onSessionUpdate ?? (() => {})
+    this.permissionBroker = options.permissionBroker ?? null // async (update, context) => 'allow' | 'deny'
+    this.connection = null
+    this.initializePromise = null
+    /** key → {acpSessionId, cwd, catalog} */
+    this.sessions = new Map()
+    /** acpSessionId → key */
+    this.byAcpId = new Map()
+    /** key → AbortSignal of the prompt currently running for that key */
+    this.activeSignals = new Map()
+    /** key → tail Promise for serializing prompt() calls per session key */
+    this.sessionQueues = new Map()
+    /** per-key update listeners (key, update) => void */
+    this.updateListeners = new Set()
+    this.agentInfo = null
+    this.agentCapabilities = null
+    this.promptCapabilities = null
+    this.idleTimer = null
+    this.disposed = false
+  }
+
+  startIdleMonitor() {
+    if (this.idleTimer !== null) return
+    this.idleTimer = setInterval(() => {
+      if (
+        this.connection !== null
+        && this.connection.alive
+        && this.activeSignals.size === 0
+        && this.connection.pending.size === 0
+        && Date.now() - this.connection.lastUsedAt > IDLE_DISPOSE_MS
+      ) {
+        this.log('info', 'disposing idle ACP connection')
+        const conn = this.connection
+        this.connection = null
+        this.initializePromise = null
+        this.agentCapabilities = null
+        this.promptCapabilities = null
+        this.sessions.clear()
+        this.byAcpId.clear()
+        this.stopIdleMonitor()
+        conn.kill()
+      }
+    }, 60_000)
+    this.idleTimer.unref?.()
+  }
+
+  stopIdleMonitor() {
+    if (this.idleTimer !== null) {
+      clearInterval(this.idleTimer)
+      this.idleTimer = null
+    }
+  }
+
+  log(level, message) {
+    this.logger?.[level]?.(`dsh-agent-hub acp: ${message}`)
+  }
+
+  /** Ensure a live, initialized connection; restart transparently on death. */
+  ensure() {
+    if (this.disposed) throw new Error('dsh-agent-hub: ACP runtime disposed')
+    if (this.connection !== null && this.connection.alive && this.initializePromise !== null) {
+      return this.initializePromise
+    }
+    if (this.initializePromise !== null) return this.initializePromise
+    const connection = new AcpConnection(
+      this.executable,
+      this.spawnArgs,
+      this.spawnCwd,
+      (conn, message) => this.handleNotification(conn, message),
+      (conn, message) => this.handleServerRequest(conn, message),
+      conn => this.handleClosed(conn),
+      this.framing,
+    )
+    this.connection = connection
+    this.initializePromise = (async () => {
+      connection.start()
+      try {
+        const result = await connection.request('initialize', {
+          protocolVersion: 1,
+          clientCapabilities: {
+            fs: { readTextFile: false, writeTextFile: false },
+            terminal: false,
+          },
+        }, { label: 'initialize', timeoutMs: this.initializeTimeoutMs })
+        this.agentInfo = {
+          name: result?.agentInfo?.name ?? 'ACP agent',
+          version: result?.agentInfo?.version ?? '',
+          protocolVersion: result?.protocolVersion,
+        }
+        this.agentCapabilities = result?.agentCapabilities ?? null
+        this.promptCapabilities = result?.agentCapabilities?.promptCapabilities ?? result?.promptCapabilities ?? null
+        this.log('info', `initialized ${this.agentInfo.name} ${this.agentInfo.version}`)
+      } catch (error) {
+        // best-effort (GitHub Copilot --acp never answers initialize): log
+        // one warn and treat the connection as ready — session/new still
+        // answers. A dead connection is NOT papered over: without a process
+        // there is nothing to be ready.
+        if (this.initializeMode !== 'best-effort' || !connection.alive) throw error
+        this.log('warn', `initialize failed, continuing best-effort: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      this.startIdleMonitor()
+      return connection
+    })().catch(error => {
+      this.initializePromise = null
+      if (this.connection === connection) this.connection = null
+      connection.kill()
+      throw error
+    })
+    return this.initializePromise
+  }
+
+  handleClosed(connection) {
+    if (this.connection !== connection) return
+    this.stopIdleMonitor()
+    this.connection = null
+    this.initializePromise = null
+    this.agentCapabilities = null
+    this.promptCapabilities = null
+    // Sessions died with the process; drop the registry so callers re-create.
+    for (const [key, session] of this.sessions) {
+      this.onSessionUpdate(key, { sessionUpdate: 'connection_lost', sessionId: session.acpSessionId })
+    }
+    this.sessions.clear()
+    this.byAcpId.clear()
+    this.log('warn', 'connection closed; session registry cleared')
+  }
+
+  handleNotification(connection, message) {
+    const params = message.params ?? {}
+    const key = this.byAcpId.get(params.sessionId)
+    if (key === undefined) return
+    const update = params.update ?? params
+    for (const listener of [...(this.updateListeners ?? [])]) listener(key, update)
+    this.onSessionUpdate(key, update)
+  }
+
+  /** session/request_permission → permission broker → JSON-RPC response. */
+  async handleServerRequest(connection, message) {
+    if (message.method !== 'session/request_permission') {
+      try {
+        connection.send({
+          jsonrpc: '2.0',
+          id: message.id,
+          error: { code: -32601, message: `Method not found: ${String(message.method)}` },
+        })
+      } catch { /* connection died mid-request */ }
+      return
+    }
+    const params = message.params ?? {}
+    const toolCall = params.toolCall ?? {}
+    const toolName = typeof toolCall.name === 'string' && toolCall.name !== '' ? toolCall.name : 'unknown'
+    const options = Array.isArray(params.options) ? params.options : []
+    const allowOption = options.find(option => option?.kind === 'allow_once' || option?.kind === 'allow_always' || /^allow/i.test(String(option?.optionId ?? option?.name ?? '')))
+    const denyOption = options.find(option => option?.kind === 'reject_once' || option?.kind === 'deny_once' || /^deny|^reject/i.test(String(option?.optionId ?? option?.name ?? '')))
+    const answer = selected => {
+      try {
+        connection.send({
+          jsonrpc: '2.0',
+          id: message.id,
+          result: { outcome: selected },
+        })
+      } catch { /* connection died mid-request */ }
+    }
+    const denyOutcome = () => (denyOption !== undefined ? { outcome: 'selected', option: denyOption } : { outcome: 'cancelled' })
+    if (this.permissionBroker === null) {
+      // No broker installed: deny (fail-closed, mirrors the direct bridge).
+      answer(denyOutcome())
+      return
+    }
+    let decision = 'deny'
+    const key = this.byAcpId.get(params.sessionId)
+    try {
+      decision = await this.permissionBroker({
+        toolName,
+        title: typeof toolCall.title === 'string' ? toolCall.title : '',
+        kind: typeof toolCall.kind === 'string' ? toolCall.kind : '',
+        argsText: (() => {
+          try { return JSON.stringify(toolCall.args ?? toolCall.rawInput ?? {}) } catch { return '{}' }
+        })(),
+        key,
+        signal: key !== undefined ? this.activeSignals.get(key) : undefined,
+        raw: toolCall,
+      })
+    } catch {
+      decision = 'deny'
+    }
+    if (decision === 'allow' && allowOption !== undefined) {
+      // Echo the option object verbatim — optionId/name/kind as the server sent them.
+      answer({ outcome: 'selected', option: allowOption })
+    } else {
+      answer(denyOutcome())
+      this.log('info', `permission denied for ${toolName}`)
+    }
+  }
+
+  /** Create (or return existing) an ACP session for a caller key. */
+  async session(key, cwd) {
+    await this.ensure()
+    const existing = this.sessions.get(key)
+    if (existing !== undefined) return existing
+    const result = await this.connection.request('session/new', {
+      cwd: cwd ?? process.cwd(),
+      mcpServers: [],
+    }, { label: 'session/new', timeoutMs: 120_000 })
+    const acpSessionId = String(result?.sessionId ?? '')
+    if (acpSessionId === '') throw new Error('dsh-agent-hub: session/new returned no sessionId')
+    const entry = {
+      acpSessionId,
+      cwd: cwd ?? process.cwd(),
+      appliedModel: typeof result?.models?.currentModelId === 'string' ? result.models.currentModelId : '',
+      appliedMode: typeof result?.modes?.currentModeId === 'string' ? result.modes.currentModeId : '',
+      catalog: {
+        models: Array.isArray(result?.models?.availableModels)
+          ? result.models.availableModels
+              .filter(m => typeof m?.modelId === 'string' && m.modelId !== '')
+              .map(m => ({ id: m.modelId, label: typeof m.name === 'string' && m.name !== '' ? m.name : m.modelId }))
+          : [],
+        currentModelId: typeof result?.models?.currentModelId === 'string' ? result.models.currentModelId : '',
+        modes: Array.isArray(result?.modes?.availableModes)
+          ? result.modes.availableModes
+              .filter(m => typeof m?.id === 'string' && m.id !== '')
+              .map(m => ({ id: m.id, label: typeof m?.name === 'string' && m.name !== '' ? m.name : m.id, description: typeof m?.description === 'string' ? m.description : '' }))
+          : [],
+        currentModeId: typeof result?.modes?.currentModeId === 'string' ? result.modes.currentModeId : '',
+        configOptions: Array.isArray(result?.configOptions) ? result.configOptions : [],
+      },
+    }
+    this.sessions.set(key, entry)
+    this.byAcpId.set(acpSessionId, key)
+    return entry
+  }
+
+  /** Drop one caller session from the local ACP registry (used by /agy reset and aux cleanup). */
+  resetSession(key) {
+    const existing = this.sessions.get(key)
+    this.activeSignals.delete(key)
+    if (existing === undefined) return false
+    this.sessions.delete(key)
+    this.byAcpId.delete(existing.acpSessionId)
+    return true
+  }
+
+  /** Best-effort model/mode application; redundant or unsupported ids are skipped. */
+  async applyConfig(key, { model, mode }) {
+    const entry = this.sessions.get(key)
+    if (entry === undefined || this.connection === null) return
+    try {
+      if (
+        typeof model === 'string'
+        && model !== ''
+        && model !== 'default'
+        && entry.catalog.models.length > 0
+        && entry.appliedModel !== model
+      ) {
+        await this.connection.request('session/set_model', { sessionId: entry.acpSessionId, modelId: model }, { label: 'session/set_model' })
+        entry.appliedModel = model
+      }
+    } catch (error) {
+      this.log('warn', `set_model ${model ?? ''} failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    try {
+      if (
+        typeof mode === 'string'
+        && mode !== ''
+        && entry.appliedMode !== mode
+        && (entry.catalog.modes.length === 0 || entry.catalog.modes.some(m => m.id === mode))
+      ) {
+        await this.connection.request('session/set_mode', { sessionId: entry.acpSessionId, modeId: mode }, { label: 'session/set_mode' })
+        entry.appliedMode = mode
+      }
+    } catch (error) {
+      this.log('warn', `set_mode ${mode ?? ''} failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /**
+   * Run one prompt turn. `promptInput` is either a plain text string or an
+   * array of ACP ContentBlocks ([{type:'text',text}, {type:'image',data,mimeType}, …])
+   * — agy declared promptCapabilities.image, so image blocks pass through.
+   * Returns an async generator of normalized events:
+   *   {type:'text', text}        — agent_message_chunk text delta
+   *   {type:'tool', ...}         — tool_call / tool_call_update snapshot
+   *   {type:'usage-context', used, size}
+   *   {type:'done', stopReason, usage}
+   * Aborting `signal` sends session/cancel and stops iterating.
+   */
+  async *prompt(key, promptInput, { signal } = {}) {
+    const entry = this.sessions.get(key)
+    if (entry === undefined) throw new Error('dsh-agent-hub: no ACP session for this key; call session() first')
+
+    const prevTurn = this.sessionQueues.get(key) ?? Promise.resolve()
+    let releaseTurn = () => {}
+    const currentTurn = new Promise(resolve => { releaseTurn = resolve })
+    const tail = prevTurn.then(() => currentTurn, () => currentTurn)
+    this.sessionQueues.set(key, tail)
+
+    await prevTurn.catch(() => {})
+    if (signal?.aborted) {
+      releaseTurn()
+      if (this.sessionQueues.get(key) === tail) this.sessionQueues.delete(key)
+      throw new Error('dsh-agent-hub: ACP prompt aborted')
+    }
+
+    await this.ensure()
+    if (signal !== undefined && signal !== null) this.activeSignals.set(key, signal)
+    const promptBlocks = typeof promptInput === 'string'
+      ? [{ type: 'text', text: promptInput }]
+      : Array.isArray(promptInput) && promptInput.length > 0
+        ? promptInput
+        : [{ type: 'text', text: String(promptInput ?? '') }]
+    const acpSessionId = entry.acpSessionId
+    const queue = []
+    let wake = null
+    let ended = false
+    let failure = null
+
+    const push = event => {
+      queue.push(event)
+      if (wake !== null) { const fn = wake; wake = null; fn() }
+    }
+
+    const onUpdate = update => {
+      const kind = update?.sessionUpdate ?? update?.update?.sessionUpdate
+      if (kind === 'agent_message_chunk') {
+        const content = update.content ?? update.update?.content
+        const text = chunkText(content)
+        if (text !== '') push({ type: 'text', text })
+      } else if (kind === 'agent_thought_chunk') {
+        const content = update.content ?? update.update?.content
+        const text = chunkText(content)
+        if (text !== '') push({ type: 'thought', text })
+      } else if (kind === 'plan') {
+        const entries = update.entries ?? update.update?.entries
+        if (Array.isArray(entries)) push({ type: 'plan', entries })
+      } else if (kind === 'tool_call' || kind === 'tool_call_update') {
+        push({
+          type: 'tool',
+          callId: String(update.toolCallId ?? ''),
+          name: typeof update.name === 'string' ? update.name : '',
+          status: typeof update.status === 'string' ? update.status : '',
+          title: typeof update.title === 'string' ? update.title : '',
+          kind: typeof update.kind === 'string' ? update.kind : '',
+          rawOutput: typeof update.rawOutput === 'string' ? update.rawOutput : '',
+        })
+      } else if (kind === 'usage_update') {
+        const used = Number(update.used ?? update.update?.used ?? NaN)
+        const size = Number(update.size ?? update.update?.size ?? NaN)
+        if (!Number.isNaN(used)) push({ type: 'usage-context', used, size: Number.isNaN(size) ? undefined : size })
+      }
+      // session_info_update / available_commands_update: cached elsewhere, not streamed.
+    }
+
+    const unsubscribe = this.subscribeSession(key, onUpdate)
+    const onAbort = () => {
+      this.notifyCancel(key)
+      failure = new Error('dsh-agent-hub: ACP prompt aborted')
+      ended = true
+      if (wake !== null) { const fn = wake; wake = null; fn() }
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    const promptPromise = this.connection
+      .request('session/prompt', { sessionId: acpSessionId, prompt: promptBlocks }, { label: 'session/prompt', timeoutMs: 0 })
+      .then(
+        result => {
+          ended = true
+          push({ type: 'done', stopReason: result?.stopReason ?? 'end_turn', usage: result?.usage })
+        },
+        error => {
+          failure = error
+          ended = true
+          push({ type: 'done', stopReason: 'error' })
+        },
+      )
+
+    try {
+      while (true) {
+        if (queue.length === 0) {
+          if (ended) break
+          await new Promise(resolve => { wake = resolve })
+          continue
+        }
+        const event = queue.shift()
+        if (event.type === 'done') {
+          for (const rest of queue.splice(0)) {
+            if (rest.type === 'text' || rest.type === 'thought') yield rest
+          }
+          if (failure !== undefined && failure !== null) throw failure
+          yield event
+          return
+        }
+        yield event
+      }
+      await promptPromise
+      if (failure !== undefined && failure !== null) throw failure
+      return { type: 'done', stopReason: 'end_turn', usage: undefined }
+    } finally {
+      signal?.removeEventListener('abort', onAbort)
+      this.activeSignals.delete(key)
+      unsubscribe()
+      releaseTurn()
+      if (this.sessionQueues.get(key) === tail) this.sessionQueues.delete(key)
+    }
+  }
+
+  /** Per-key update subscription used by prompt(); returns unsubscriber. */
+  subscribeSession(key, listener) {
+    const wrapper = (updateKey, update) => {
+      if (updateKey === key) listener(update)
+    }
+    const previous = this.updateListeners ?? (this.updateListeners = new Set())
+    previous.add(wrapper)
+    return () => previous.delete(wrapper)
+  }
+
+  notifyCancel(key) {
+    const entry = this.sessions.get(key)
+    if (entry === undefined || this.connection === null) return
+    this.connection.notify('session/cancel', { sessionId: entry.acpSessionId })
+  }
+
+  /**
+   * Live catalog for the agent list UI. Reuses one dedicated probe session
+   * (created lazily, never closed — session/close proved to wedge the agy
+   * server's ability to answer subsequent session/new calls on this
+   * connection, so we avoid it entirely).
+   */
+  async probe(cwd) {
+    const entry = await this.session('dsh-agent-hub:probe', cwd ?? process.cwd())
+    return {
+      models: entry.catalog.models,
+      modes: entry.catalog.modes,
+    }
+  }
+
+  dispose() {
+    this.disposed = true
+    this.stopIdleMonitor()
+    if (this.connection !== null) this.connection.kill()
+    this.connection = null
+    this.initializePromise = null
+    this.agentCapabilities = null
+    this.promptCapabilities = null
+    this.sessions.clear()
+    this.byAcpId.clear()
+    this.sessionQueues.clear()
+  }
+}
+
+export { AcpConnection }

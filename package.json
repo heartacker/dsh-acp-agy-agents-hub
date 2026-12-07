@@ -1,0 +1,55 @@
+{
+  "name": "dsh-acp-agy-agents-hub",
+  "version": "0.2.1",
+  "type": "module",
+  "description": "Unified agent bridge for DeepSeek Harness: Google Antigravity via direct CLI and ACP (agy acp --stdio), extra ACP agents (e.g. GitHub Copilot CLI), plus the composer agent selector.",
+  "license": "MIT",
+  "author": "heartacker <heartacker@outlook.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/heartacker/dsh-acp-agy-agents-hub.git"
+  },
+  "homepage": "https://github.com/heartacker/dsh-acp-agy-agents-hub#readme",
+  "bugs": "https://github.com/heartacker/dsh-acp-agy-agents-hub/issues",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "dsh-bundle",
+    "deepseek-harness",
+    "acp",
+    "antigravity",
+    "agy",
+    "copilot",
+    "agent-hub"
+  ],
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./acp": "./acp.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "acp.js",
+    "client.js",
+    "hook.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "check": "node --check index.js && node --check acp.js && node --check client.js && node --check hook.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-tool"
+      ]
+    }
+  }
+}
