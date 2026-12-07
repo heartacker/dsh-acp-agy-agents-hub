@@ -1,175 +1,205 @@
 # dsh-acp-agy-agents-hub
 
-DeepSeek Harness (DSH) 统一 agent 桥插件：**一个项目同时支持 ACP 协议与 agy 直连**，并带 composer 级 **agent 选择器**——脸是 DSH 的脸（原生卡片 / 审批 / 渲染 / 模型选择器），心是 AGY 的心（引擎完全跑在 agy 上），能力对齐并超出 AionUi/AionCore 的桥接层。
+> **DeepSeek Harness (DSH) 的统一 Agent 接管层** —— 一个插件，让本机任意 ACP 协议 Agent（Google Antigravity、GitHub Copilot CLI…）与 agy 直连同时入驻 DSH：脸是 DSH 的脸（原生卡片 / 审批 / 渲染 / 模型选择器），心是外部 Agent 的心（引擎完全跑在 agy / copilot 上）。
 
-前身 `dsh-antigravity-bridge`（`@local/dsh-antigravity`），改名并扩展而来；prefs / 会话映射文件自动从旧文件迁移。
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![DSH Plugin](https://img.shields.io/badge/DSH-plugin-brightgreen)](https://github.com/heartacker/dsh-acp-agy-agents-hub)
+[![ACP](https://img.shields.io/badge/protocol-ACP-1.0-orange)](https://agentclientprotocol.com)
 
-## 两个后端
+## 为什么需要它
 
-| | direct（直连） | acp（ACP 协议） |
-| --- | --- | --- |
-| 进程模型 | 每轮一个 `agy -p` 进程 | 一个常驻 `agy acp --stdio` 进程 |
-| LLM Provider | `antigravity` | `antigravity-acp` |
-| 流式输出 | 回合结束一次性 | `agent_message_chunk` 实时 text-delta |
-| 工具进度 | reasoning 折叠块（事后） | `tool_call/_update` 实时进 reasoning |
-| 权限门控 | PreToolUse hook → DSH 审批 | `session/request_permission` → DSH 审批 |
-| 上下文用量 | 无 | `usage_update {used,size}`（1M 窗口） |
-| 会话模式 | accept-edits / auto / plan | default / accept-edits / auto / plan |
-| 模型 id | 完整 id（含 effort 后缀） | `session/set_model`（完整 id，同上） |
-| 独有能力 | `--json-schema` 结构化输出、项目/工作区参数 | 斜杠命令清单、会话标题、tier 信息 |
+DSH 原生模型很强，但你本机可能已经装好了更强的 Agent 引擎——Antigravity（agy）、GitHub Copilot CLI……它们有自己的工具、上下文管理、权限体系。**在此之前，想在 DSH 里用它们，要么开终端切窗口，要么忍受简陋的协议桥。**
 
-两后端共享 `~/.dsh/agent-hub-prefs.json` 偏好（backend / model / mode / effort）与 `~/.dsh/agent-hub-sessions.json` 会话映射（自动迁移旧 `antigravity-*.json`）。
+这个插件把"接管"做成了一等公民：
 
-## Agent 选择器（composer 左侧）
+- 🎛️ **一个会话同一时间只被一个引擎接管**，点一下大胶囊即切换（DSH 原生 / AGY / Copilot / 任意配置的 ACP Agent）
+- 🔀 **切换不丢上下文**：切走再切回，中间的对话自动接力；首次接手自动注入近期历史摘要
+- 🧠 **外部会话可恢复**：从 DSH 里直接续聊 agy 命令行的历史会话（等价 `agy -c`），按工作区过滤
+- ⚡ **流式体验完整透传**：正文、思考链（thought）、plan、工具进度、上下文用量全部实时流式
+- 🛡️ **权限映射到 DSH 审批卡**：外部 Agent 的每个工具调用都走 DSH 原生审批链（或一键全放行）
+- 🗣️ **外部 Agent 的斜杠命令直接绑定为 DSH 原生命令**：自动补全、带描述、免前缀直达
+- 🖼️ **图片透传**：ACP 通道原生 base64 图片直传（视觉往返实测）
+- ♻️ **进程自治**：常驻 ACP 进程空闲 10 分钟自动回收，下次发消息自动拉起并 `session/load` 无缝续接
 
-`conversation.input.left` 槽位上的 **AGY 胶囊按钮**：
+## 大胶囊：当前窗口由谁接管
 
-- 点开下拉：两个后端各自的模型列表（直连 = `agy models` TSV；ACP = `session/new` 目录）+ 模式 chips
-- **点模型 = 一键切换**：`POST /agent-hub/select` → 宿主调 `sessionController.selectModel({sessionId, provider, model})`，当前会话的下一轮立即路由到该后端；同时持久化为默认
-- 点模式 chip = 保存为该后端默认模式（ACP 会话实时 `session/set_mode`）
-- 模型也照常出现在 **DSH 原生模型选择器**（两个 provider 组：Antigravity / Antigravity ACP）
-- `/agy backend [direct|acp]` 命令行切换默认后端
+composer 左侧的分段式胶囊，**亮谁就是谁在接管**（严格跟随当前会话的真实状态，双向同步）：
 
-## 提供的工具（模型面，全部保留）
-
-| 工具 | 作用 |
-| --- | --- |
-| `antigravity` | 跑一轮 agy agent（直连后端，无头 print 模式）。返回最终回复、agy conversation_id（传回即可续聊）、token 用量、逐步摘要（含工具参数 / 错误 / 耗时）、被阻断步骤列表 |
-| `antigravity_models` | 列出本机 agy 可用模型（完整 id 含 effort 后缀，可直接作 `model` 参数） |
-| `antigravity_conversations` | 列出 agy 已保存会话（id 可作 `conversation_id` 续聊） |
-| `antigravity_usage` | 查询账号配额（各模型家族的周/五小时限额、剩余百分比、重置时间） |
-| `antigravity_mcp` | 列出 agy 配置的 MCP 服务器（名称 / 类型 / 状态 / 命令） |
-| `antigravity_conversation_compact` | 预览或执行 agy 会话压缩（默认 dry-run；原件保留为备份，支持 undo） |
-
-## ACP 运行时（acp.js）
-
-全部 wire 形状经真机探针验证（Antigravity ACP Server 1.5.22），容错解析应对 agy 自升级：
-
-```mermaid
-sequenceDiagram
-    participant DSH as DSH 宿主 (LLM 适配器 antigravity-acp)
-    participant RT as AcpRuntime (acp.js)
-    participant AGY as agy acp --stdio
-
-    DSH->>RT: session(key=DSH sessionId, cwd)
-    RT->>AGY: session/new {cwd, mcpServers:[]}
-    AGY-->>RT: {sessionId, models, modes, configOptions}
-    DSH->>RT: applyConfig (set_model / set_mode)
-    loop 每轮
-        DSH->>RT: prompt(key, text)
-        RT->>AGY: session/prompt {sessionId, prompt}
-        AGY-->>RT: session/update: tool_call / tool_call_update / usage_update
-        AGY->>RT: session/request_permission (工具需要授权时)
-        RT->>DSH: ctx.approval.request → DSH 审批卡
-        DSH-->>RT: allowed-once / rejected
-        RT-->>AGY: {outcome: selected option} / {outcome: cancelled}
-        AGY-->>RT: session/update: agent_message_chunk (实时文本)
-        AGY-->>RT: 响应 {stopReason, usage}
-        RT-->>DSH: text-delta / reasoning / usage / finish
-    end
+```text
+╭────────────────────────────────────────────╮
+│ [ DSH ]   [ ● AGY ▾ ]   [ Copilot ]        │
+╰────────────────────────────────────────────╯
 ```
 
-实测确认的协议要点（与 ACP 规范的差异处已按实际实现处理）：
+- **空闲时点击任意小胶囊** → 立即切换接管者（自动沿用该引擎上次的模型）
+- **运行中点击** → 弹出确认框（"正在运行，是否强行中断并切换？"）
+- **被外部 Agent 接管时**大胶囊边框染主题色，一眼可辨
+- 点**已激活**的小胶囊展开详情面板：
+  - 模型列表（点击即切，右侧原生模型选择器同步隔离为当前接管者的模型）
+  - 执行模式 chips（agy: default/accept-edits/auto/plan；copilot: Agent/Plan/Autopilot）
+  - AGY 专属：**协议切换**（ACP 推荐 / 直连 CLI）、**agy 历史会话恢复列表**（带"本工作区"徽标 + `⟳ 恢复最近 (agy -c)`）
+  - **斜杠命令区**（该 Agent 推送的命令，已绑定为原生命令，点击复制）
+  - **重置上下文**按钮（等价 `/agy reset`）
+- **右侧模型选择器自动隔离**：DSH 接管只看原生模型，AGY 接管只看 AGY 模型，绝不串台
 
-- 帧：LSP 风格 `Content-Length: N\r\n\r\n{json}`（双向）
-- `initialize` → protocolVersion 1、loadSession、promptCapabilities.image、authMethods
-- `session/new` → `models.availableModels`（20 个，完整 id）、`modes`（含 `default`）、`configOptions`（model / thought_level / mode）、`_meta.antigravity.tier`
-- **无独立 stop 通知**：`stopReason` 在 `session/prompt` 响应里（`end_turn` / `cancelled` / …）+ 六项 token 用量
-- `agent_message_chunk.content` 是**单个对象**（规范说数组）→ 容错两者
-- `session/request_permission` 的 `params.options` 是**扁平数组**（规范是嵌套），选项带 `optionId`/`kind: allow_once|reject_once`，请求 id 是字符串；回答须**原样回显选项对象**
-- `session/list` 可列历史会话；`session/cancel` 通知用于中止
+## 架构
 
-## 权限门控（permissions: ask）
+```mermaid
+flowchart LR
+    subgraph DSH["DSH 宿主"]
+        UI["Web GUI<br/>大胶囊 / 审批卡 / 模型选择器"] --> HUB["dsh-acp-agy-agents-hub<br/>(index.js)"]
+    end
+    subgraph HUBL["接管层"]
+        HUB --> BIND["会话绑定表<br/>agent-hub-bindings.json"]
+        HUB --> CMD["斜杠命令动态绑定"]
+        HUB --> GUIDE["guidance 首帧注入"]
+    end
+    subgraph RT["AcpRuntime 多实例 (acp.js)"]
+        BIND --> AGY["antigravity-acp<br/>agy acp --stdio (LSP 帧)"]
+        BIND --> CP["acp-copilot<br/>copilot.cmd --acp (NDJSON 帧)"]
+        BIND --> DIR["antigravity 直连<br/>agy -p 每轮一进程"]
+    end
+    AGY --> G[("agy 磁盘会话<br/>session/list · session/load")]
+    CP --> C[("GitHub Copilot")]
+    DIR --> G
+```
 
-- **直连后端**：PreToolUse hook（`<workspace>/.agents/hooks.json` 临时注册，回合结束字节级还原）→ 回环 HTTP → `ctx.approval.request` → DSH 审批卡；拒绝 reason 传回 agy 模型
-- **ACP 后端**：`session/request_permission` → 同一条 `ctx.approval.request` 链；allowed-once → 回显 allow 选项，其余 → cancelled（agy 按拒绝处理，rawOutput 含“不得绕过”模型提示）
-- `permissions: skip`（改配置）= 两后端全放行
+两个后端共享 `~/.dsh/agent-hub-prefs.json`（偏好）与 `~/.dsh/agent-hub-bindings.json`（每会话绑定），旧 `antigravity-*.json` 自动迁移。
 
-## 宿主 web 路由（客户端半使用）
+## DSH ↔ ACP 能力映射
 
-| 路由 | 作用 |
-| --- | --- |
-| `GET /agent-hub/agents` | 双后端目录（模型 + 模式 + 可用性）+ prefs |
-| `POST /agent-hub/select` | `{sessionId, backend, model, mode}` → 切当前会话模型 + 持久化 |
-| `POST /agent-hub/prefs` | 更新默认偏好 |
-| `GET /agent-hub/state` / `/agent-hub/models` / `/agent-hub/progress` | 状态 / 直连模型表 / 工具卡实时进度 |
-
-## 前置条件
-
-- 本机安装 Antigravity CLI 且已登录：`agy` 在 PATH 上（安装后 DSH 重启生效）
-- ACP 后端需要 `agy acp` 子命令（1.5.x 自带）
+| DSH 能力 | 映射方式 | 状态 |
+| --- | --- | --- |
+| 权限管理（审批卡） | ACP `session/request_permission` → DSH `ctx.approval.request`；`permissions: skip` 时自动放行 | ✅ |
+| 模型选择 | 大胶囊/选择器 → `session/set_model`；右侧选择器按接管者隔离 | ✅ |
+| 执行模式 | 模式 chips → `session/set_mode` | ✅ |
+| 斜杠命令 | `available_commands_update` → **动态注册为 DSH 原生命令**（自动补全 + 描述 + owner 守卫） | ✅ |
+| 提示词引导 | `guidance` 配置注入新会话首帧 + agy 原生 `AGENTS.md` + copilot 原生 `.github/copilot-instructions.md` | ✅ 三层互补 |
+| 上下文用量 | `usage_update` → reasoning 区 `[context used/size]` | ✅ |
+| 会话恢复 | `session/list`（带 cwd）→ 选择器；`session/load` / `--conversation` 续接 | ✅ |
+| **ask-user 提问卡** | ACP 协议无此机制（仅 request_permission），无法实现 | ❌ 协议限制 |
+| 配额 /usage | 仅 agy（`/agy usage`）；copilot 等无 ACP 配额接口 | ⚠️ agy 专属 |
 
 ## 安装
 
-### 方式一：通过 DSH CLI 安装（GitHub / npm）
+### 方式一：DSH CLI（推荐）
 
 ```sh
-# 从 GitHub 安装
 dsh plugin add github:heartacker/dsh-acp-agy-agents-hub
-
 # 或发布到 npm 后：
 dsh plugin add dsh-acp-agy-agents-hub
 ```
 
-### 方式二：本地开发 link 安装
+### 方式二：本地开发 link
 
-1. 本目录放入工作区，然后在目标 profile（`~/.dsh/profiles/desktop` 或 `web`）的 `package.json`：
+1. 目标 profile（`~/.dsh/profiles/desktop` 或 `web`）的 `package.json`：
    - `dsh.profile.bundles` 加 `"dsh-acp-agy-agents-hub"`
    - `dependencies` 加 `"dsh-acp-agy-agents-hub": "link:<本目录绝对路径>"`
-2. 在 profile 目录执行 pnpm install（用 DSH 自带 runtime 的 pnpm）
-3. 重启 DSH（或等 Loader 实时重载）
+2. profile 目录执行 pnpm install（用 DSH 自带 runtime 的 pnpm）
+3. 重启 DSH（或修改 profile 的 `cordis.patch.yml` 内容触发 Loader 热重载——注意：必须真实修改内容，仅触摸 mtime 无效）
 
-## 配置（profile patch 里该行 config）
+## 配置
 
 ```yaml
 - id: tool-agent-hub
   name: 'dsh-acp-agy-agents-hub'
   config:
-    cli: agy            # agy 可执行文件，可写绝对路径
-    printTimeout: 1h    # 直连后端单轮 --print-timeout（Go duration 语法）
+    cli: agy                # agy 可执行文件（可写绝对路径）
+    printTimeout: 1h        # 直连后端单轮超时（Go duration 语法）
     toolTimeoutMs: 900000   # DSH 工具调用超时
     maxOutputChars: 100000  # 回复文本截断上限
-    permissions: ask    # ask = 每个 agy 工具调用走 DSH 审批；skip（默认）= 全放行
+    permissions: skip       # ask = 外部工具调用走 DSH 审批卡；skip = 全放行
+    bindSlashCommands: true # 外部 agent 斜杠命令绑定为 DSH 原生命令（默认开）
+    guidance: ''            # 提示词引导：注入每个新建外部会话的首个 prompt
+    acpAgents:              # 额外 ACP stdio agent（每项一个常驻运行时 + provider）
+      - id: copilot
+        label: GitHub Copilot
+        command: copilot.cmd
+        args: ['--acp']
+        framing: ndjson          # agy acp 走默认 lsp Content-Length 帧
+        initialize: best-effort  # initialize 失败不让该后端整体不可用
+        # guidance: '...'        # 覆盖全局 guidance
 ```
+
+## 斜杠命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `/agy <prompt>` | 直接把指令发给本机 agy（自动续聊当前会话） |
+| `/agy models` | 列出 agy 可用模型 |
+| `/agy usage` | 查看 Antigravity 账号配额 |
+| `/agy status` | 当前会话的绑定与配置 |
+| `/agy commands` | 列出本会话采集到的外部斜杠命令 |
+| `/agy resume [id]` | 恢复 agy 历史会话（不带 id = 最近一条，等价 `agy -c`） |
+| `/agy reset` | 清除续聊绑定（下次开新会话） |
+| `/agy backend [值]` | 查看/设置默认后端 |
+| `/<外部命令>` | **外部 Agent 推送的命令直接可用**（如 copilot 接管时 `/compact`、`/plan`），自动补全带描述，处理器自动校验接管状态 |
+
+## 提供的模型面工具
+
+| 工具 | 作用 |
+| --- | --- |
+| `antigravity` | 跑一轮 agy agent（直连后端，无头 print 模式），返回回复 / conversation_id / 用量 / 逐步摘要 |
+| `antigravity_models` | 本机 agy 可用模型（完整 id 含 effort 后缀） |
+| `antigravity_conversations` | agy 已保存会话（id 可续聊） |
+| `antigravity_usage` | 账号配额（周/五小时限额） |
+| `antigravity_mcp` | agy 配置的 MCP 服务器 |
+| `antigravity_conversation_compact` | 会话压缩（dry-run / 执行 / undo） |
+
+## 切换时的上下文与提示词注入
+
+- **切回已有绑定的 Agent**：只发送它上次发言以来的新消息（末尾连续 user 消息合并；DSH 注入的 `Time sampled...` 元信息帧不再吞掉真实输入）
+- **切到新 Agent**：注入 `[Prior conversation context]` 近期历史摘要 + guidance（若配置）
+- **中途切走再切回**：期间发生在其他 Agent 上的对话以 `[Turns on another agent]` 补入，不断片
+- **DSH 系统提示词 / 技能目录**：不注入外部 Agent（它们有自己的工具体系）；显式 `/技能名` 调用的正文会随消息带给外部 Agent
+- **恢复的历史会话**：不注入 guidance、不注入历史摘要（保留 agy 原上下文）
+
+## 权限门控
+
+- **直连后端**：PreToolUse hook（工作区 `.agents/hooks.json` 临时注册，回合结束字节级还原）→ 回环 HTTP → DSH 审批卡；拒绝 reason 传回 agy 模型
+- **ACP 后端**：`session/request_permission` → 同一条审批链；allowed-once → 回显 allow 选项，其余 → 按拒绝处理
+- `permissions: skip` = 两后端全放行（ACP 自动回 allow）
+
+## ACP 运行时（acp.js）
+
+全部 wire 形状经真机探针验证（Antigravity ACP Server 1.5.x、Copilot CLI 1.0.12x），容错解析应对自升级：
+
+- 帧：LSP 风格 `Content-Length`（agy）/ NDJSON 行帧（copilot），每连接一选
+- `initialize`：required（agy）/ best-effort（copilot 初始化慢或不答时超时放行）
+- `session/new` → 模型目录 / 模式 / configOptions / tier；`session/load` → 恢复磁盘会话（抑制历史重放帧）
+- `session/update`：agent_message_chunk（实时文本）/ agent_thought_chunk（思考链）/ plan / tool_call(_update) / usage_update / available_commands_update（斜杠命令采集）
+- `session/request_permission`：扁平 options 数组（与规范的嵌套形状不同），回答原样回显选项对象
+- Windows npm 垫片：.cmd/.bat 自动经 `cmd.exe /d /s /c` 启动
+- 空闲 10 分钟自动回收连接；同会话 prompt 串行化；崩溃自动重启
 
 ## 测试
 
-- `.dsh-debug/probe-agy-acp*.mjs`：ACP wire 协议真机探针（帧格式 / initialize / session/new / set_model / set_mode / prompt 流 / request_permission / session/list）
+- `.dsh-debug/test-agent-hub-acp.mjs`：ACP 真机回归（17 项）
 - `.dsh-debug/test-antigravity.mjs`：直连后端单元测试（真实抓包帧）
-- `.dsh-debug/test-antigravity-apply.mjs`：直连端到端干跑（stub 审批链）
-
-## DSH ↔ ACP 能力映射（研究结论）
-
-| DSH 能力 | 映射方式 | 状态 |
-| --- | --- | --- |
-| 权限管理（审批卡） | ACP `session/request_permission` → DSH `ctx.approval.request`；`permissions: skip` 时自动放行 | ✅ 双向打通 |
-| 模型选择 | 大胶囊/模型选择器 → `session/set_model`（目录来自 `session/new`）；右侧原生选择器按接管者隔离 | ✅ |
-| 执行模式 | 大胶囊模式 chips → `session/set_mode`（default/accept-edits/auto/plan；copilot 为 agent/plan/autopilot） | ✅ |
-| 斜杠命令 | agy 经 `available_commands_update` 推送 → `/agy commands` + 大胶囊弹层"斜杠命令"区（点击复制） | ✅ 只读透出 |
-| 提示词引导 | ① 配置 `guidance`：注入每个【新建】外部会话的首个 prompt（ACP 无 system-prompt 字段，以首帧指令块实现；各 acpAgents 可覆盖）② agy 原生读工作区 `AGENTS.md` ③ copilot 原生读 `.github/copilot-instructions.md` | ✅ 互补三层 |
-| 上下文用量 | `usage_update {used,size}` → reasoning 区 `[context used/size]` | ✅ |
-| **ask-user 提问** | **ACP 协议无此机制**（只有 request_permission），外部 agent 无法触发 DSH 提问卡；其内部澄清只能靠 agent 自身多轮文本 | ❌ 协议限制 |
-| /usage 配额 | 仅 agy：`/agy usage`（`agy usage` CLI）；copilot 等无 ACP 配额接口 | ⚠️ agy 专属 |
-| DSH 工具/Skill 目录 | 不透传（外部 agent 自带工具集）；显式 `/技能名` 调用的正文会随消息合并带给外部 agent | 按设计 |
-
-## 会话恢复（resume）
-
-- **大胶囊 AGY 弹层 → "agy 会话"区**：列出 agy 历史会话（ACP `session/list`，带 cwd；ACP 不可用时回退 `agy conversations list`），**当前工作区的会话排前并带"本工作区"徽标**，点击即绑定；"⟳ 恢复最近 (agy -c)" 一键恢复最近一条
-- **`/agy resume [id]`**：不带 id = 恢复最近一条（等价 `agy -c`）；直连后端下一轮走 `--conversation`，ACP 后端下一轮走 `session/load`
-- 恢复的会话不注入 guidance、不注入 DSH 历史摘要（保留 agy 原上下文）
-
-## 切换时的上下文与提示词注入行为
-
-- **切到已有绑定的 agent**：只发送自该 agent 上次发言以来的新消息（末尾连续 user 消息合并，DSH 注入的 `Time sampled...` 等元信息帧不再吞掉真实输入）
-- **切到新 agent / 新建绑定**：注入 `[Prior conversation context]` 近期历史摘要
-- **中途切走再切回**：期间发生在其他 agent 上的对话以 `[Turns on another agent since last message]` 补入
-- **DSH 系统提示词/技能目录**：不注入外部 agent（它们有自己的工具体系）；新会话的 guidance 配置例外（见上表）
+- `.dsh-debug/test-antigravity-apply.mjs`：apply() 干跑 + web 路由端到端
+- `.dsh-debug/test-commands-capture.mjs`：斜杠命令采集与绑定归一化
+- `.dsh-debug/test-copilot-acp.mjs`：NDJSON 帧格式 + copilot 真机
 
 ## 已知边界
 
-- ACP 后端下 agy 是完整 agent 而非裸 LLM：DSH 侧工具 schema 不透传（agy 用自己的工具）
-- **图像透传**：ACP 后端把最后一条用户消息的图片经 `attachments.readImageRequest` 读出字节，作为 ACP `image` ContentBlock（base64）直传（agy 声明 `promptCapabilities.image`，已用红图视觉往返实测）；字节不可用时退化为宿主路径文本。直连后端（print 模式无图像通道）始终用路径文本提示 agy 自行读取
-- 辅助 purpose（标题/摘要）在 ACP 后端走独立 plan-mode 会话（`dsh-agent-hub:aux`），仍有 token 成本
-- ACP 进程崩溃后自动重启，会话注册表清空（agy 磁盘会话仍在；`session/load` 重连是后续增强）
+- ACP 后端下外部 Agent 是完整 agent 而非裸 LLM：DSH 侧工具 schema 不透传（外部 Agent 用自己的工具）
+- **ask-user 提问卡**：ACP 协议无此机制，外部 Agent 无法触发 DSH 提问
+- 辅助 purpose（标题/摘要）走独立 plan-mode 会话（`dsh-agent-hub:aux`），仍有 token 成本
 - `--remote-agent` / `--remote-control`、`agy update` 等进程级/远端能力未接入
-- 其他 ACP agent（如 GitHub Copilot CLI 的 `copilot --acp`，已实测可用但用 **NDJSON 帧**而非 LSP 帧）接入需要帧格式自适应 + 配置化注册表，是下一步增强
+- 外部斜杠命令与 DSH 已有命令同名时会跳过注册（可用 `bindSlashCommands: false` 整体关闭）
+
+## 🙏 打赏
+
+如果这个插件帮到了你，欢迎请作者喝杯咖啡：
+
+<p align="center">
+  <img src="docs/sponsor-qr.png" width="240" alt="打赏二维码（GitHub Sponsors）" />
+</p>
+
+<p align="center">扫码或访问 <a href="https://github.com/sponsors/heartacker">GitHub Sponsors</a> 赞助作者</p>
+
+> 微信 / 支付宝收款码可放入 `docs/` 目录后在此替换展示。
+
+## License
+
+[MIT](LICENSE)

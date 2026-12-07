@@ -73,10 +73,27 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+/**
+ * Normalize an ACP available_commands_update payload into bindable slash
+ * commands: names lose any leading '/', gain an optional argument hint, and
+ * entries without a usable simple name (spaces, slashes, empty) are dropped —
+ * DSH command names must be a single token.
+ */
+function normalizeAgentCommandList(raw) {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map(c => ({
+      name: String(c?.name ?? '').replace(/^\/+/, '').trim(),
+      description: String(c?.description ?? ''),
+      hint: String(c?.input?.hint ?? c?.hint ?? ''),
+    }))
+    .filter(c => /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(c.name))
+}
+
 /** Cordis plugin id used by loader diagnostics. */
 export const name = 'tool-agent-hub'
 // Pure helpers exported for tests.
-export { summarizeTurn, parseModels, parseConversations, parseUsage, parseMcp, parseCompact, lastUserText, buildPromptFromMessages, lastUserImageRefs, isHubProvider, ownerOfProvider, renderTurn, runAgy, AGY_MODES, AGY_EFFORTS }
+export { summarizeTurn, parseModels, parseConversations, parseUsage, parseMcp, parseCompact, lastUserText, buildPromptFromMessages, lastUserImageRefs, isHubProvider, ownerOfProvider, renderTurn, runAgy, AGY_MODES, AGY_EFFORTS, normalizeAgentCommandList }
 
 /** loader (module importer), tools (registration), systemPrompt (guidance). */
 export const inject = ['loader', 'tools', 'systemPrompt']
@@ -612,6 +629,12 @@ export async function apply(ctx, config) {
      * copilot 原生读取 .github/copilot-instructions.md，与本配置互补。
      */
     guidance: nonBlank(config?.guidance) ?? '',
+    /**
+     * 直接绑定外部 agent 的斜杠命令（available_commands_update）为 DSH
+     * 原生命令：自动补全 + 描述 + 免 /agy 前缀。命令处理器会校验当前
+     * 会话是否由对应 agent 接管。默认开启；改 false 关闭。
+     */
+    bindSlashCommands: config?.bindSlashCommands !== false,
   }
   if (!Number.isInteger(settings.toolTimeoutMs) || settings.toolTimeoutMs < 1000) throw new Error('dsh-agent-hub: toolTimeoutMs must be an integer >= 1000')
   if (!Number.isInteger(settings.maxOutputChars) || settings.maxOutputChars < 1000) throw new Error('dsh-agent-hub: maxOutputChars must be an integer >= 1000')
@@ -1067,10 +1090,34 @@ export async function apply(ctx, config) {
 
   /** backendId → AcpRuntime ('antigravity-acp' + one per acpAgents entry). */
   const acpRuntimes = new Map()
+  /**
+   * Slash-command binding state: latest command list per backend (pushed via
+   * available_commands_update) plus listeners that (re)bind them as native
+   * DSH commands in every mounted commands context.
+   */
+  const latestCommandsByBackend = new Map()
+  const commandSyncListeners = new Set()
+  const announceAgentCommands = (backendId, commands) => {
+    const normalized = normalizeAgentCommandList(commands)
+    if (normalized.length === 0) return
+    const known = latestCommandsByBackend.get(backendId) ?? []
+    const same = known.length === normalized.length
+      && known.every((c, i) => c.name === normalized[i].name && c.description === normalized[i].description)
+    if (same) return
+    latestCommandsByBackend.set(backendId, normalized)
+    for (const listener of [...commandSyncListeners]) listener()
+  }
   const mountAcpRuntime = (backendId, runtimeOptions) => {
     const runtime = new AcpRuntime({
       logger: ctx.logger,
       permissionBroker: settings.permissions === 'ask' ? makeAcpPermissionBroker(backendId) : () => 'allow',
+      onSessionUpdate: (key, update) => {
+        const kind = update?.sessionUpdate ?? update?.update?.sessionUpdate
+        if (kind !== 'available_commands_update') return
+        const raw = update.availableCommands ?? update.commands
+          ?? update.update?.availableCommands ?? update.update?.commands
+        if (Array.isArray(raw)) announceAgentCommands(backendId, raw)
+      },
       ...runtimeOptions,
     })
     acpRuntimes.set(backendId, runtime)
@@ -1713,7 +1760,8 @@ export async function apply(ctx, config) {
         if (req.method !== 'GET') { sendJson(res, 405, { error: 'GET only' }); return }
         const url = new URL(req.url, 'http://localhost')
         const sid = (url.searchParams.get('sessionId') ?? '').trim()
-        const runtime = acpRuntimes.get('antigravity-acp')
+        const backend = (url.searchParams.get('backend') ?? '').trim()
+        const runtime = acpRuntimes.get(backend !== '' ? backend : 'antigravity-acp')
         const commands = sid !== '' && runtime !== undefined ? runtime.commandsFor(sid) : []
         sendJson(res, 200, { commands })
       },
@@ -3221,9 +3269,119 @@ export async function apply(ctx, config) {
     }), 'dsh-agent-hub: /agy command')
   }
 
+  /**
+   * Bind external agents' slash commands (available_commands_update) as
+   * native DSH commands: autocomplete + description, no /agy prefix. The
+   * handler guards that the session is actually taken over by the owning
+   * agent, then routes the raw "/name args" text as one turn.
+   */
+  const mountAgentCommandBinding = (targetCtx, commandsService) => {
+    if (settings.bindSlashCommands !== true) return
+    if (commandsService === undefined || typeof commandsService.register !== 'function') return
+    const registered = new Map() // name → disposer
+    const runBoundCommand = async (backendId, command, invocation) => {
+      const sessionId = invocation.agent?.id
+      const cwd = invocation.agent?.session?.cwd ?? invocation.agent?.options?.cwd ?? resolveSessionCwd(sessionId)
+      const owner = backendId === 'antigravity-acp' ? 'agy' : backendId
+      const ownerLabel = backendId === 'antigravity-acp' ? 'AGY' : (acpAgents.find(a => a.id === backendId)?.label ?? backendId)
+      const binding = getSessionBinding(sessionId)
+      if (binding === null || binding.owner !== owner) {
+        return { kind: 'error', text: `/${command.name} 是 ${ownerLabel} 的命令；当前会话未由 ${ownerLabel} 接管（点左侧大胶囊切换后再试）。` }
+      }
+      const input = `/${command.name}${String(invocation.rawInput ?? '').trim() !== '' ? ' ' + String(invocation.rawInput).trim() : ''}`
+      // AGY sessions may be bound to the direct transport: run a print turn.
+      if (backendId === 'antigravity-acp' && binding.transport === 'direct') {
+        try {
+          const existingConvId = typeof sessionId === 'string' ? sessionConvMap.get(sessionId) : undefined
+          const directPrefs = getBackendPrefs('direct')
+          const result = await turn({
+            prompt: input,
+            ...(existingConvId !== undefined ? { conversationId: existingConvId } : {}),
+            workspace: cwd,
+            ...(nonBlank(directPrefs.model) !== undefined ? { model: nonBlank(directPrefs.model) } : {}),
+            ...(nonBlank(directPrefs.mode) !== undefined && AGY_MODES.has(nonBlank(directPrefs.mode)) ? { mode: nonBlank(directPrefs.mode) } : {}),
+            ...(nonBlank(directPrefs.effort) !== undefined && AGY_EFFORTS.has(nonBlank(directPrefs.effort)) ? { effort: nonBlank(directPrefs.effort) } : {}),
+            agent: invocation.agent,
+            callId: typeof invocation.commandId === 'string' ? invocation.commandId : undefined,
+            signal: invocation.signal,
+          })
+          if (typeof sessionId === 'string' && result.conversation_id !== '') setSessionConv(sessionId, result.conversation_id)
+          const lines = []
+          if (result.response !== '') lines.push(result.response.trim())
+          lines.push('', `_agy(direct): ${result.status} · conv: ${result.conversation_id.slice(0, 8)}…_`)
+          return { kind: 'success', text: lines.join('\n') }
+        } catch (error) {
+          return { kind: 'error', text: error instanceof Error ? error.message : String(error) }
+        }
+      }
+      const runtime = acpRuntimes.get(backendId)
+      if (runtime === undefined) return { kind: 'error', text: `后端 ${backendId} 不可用。` }
+      try {
+        const key = typeof sessionId === 'string' && sessionId !== '' ? sessionId : `dsh-agent-hub:cmd:${backendId}`
+        const entry = await runtime.session(key, cwd)
+        const lines = []
+        let tokenLine = ''
+        for await (const event of runtime.prompt(key, input, { signal: invocation.signal })) {
+          if (event.type === 'text') lines.push(event.text)
+          else if (event.type === 'tool' && (event.status === 'failed' || event.status === 'error')) {
+            lines.push(`✗ ${event.name}: ${clip((event.rawOutput ?? '').split('\n')[0] ?? '', 160)}`)
+          } else if (event.type === 'done' && event.usage !== undefined && event.usage !== null) {
+            tokenLine = `${Number(event.usage.totalTokens ?? 0)} tokens`
+          }
+        }
+        const meta = [ownerLabel, `conv: ${entry.acpSessionId.slice(0, 8)}…`, ...(tokenLine !== '' ? [tokenLine] : [])]
+        return { kind: 'success', text: [...lines, '', `_${meta.join(' · ')}_`].join('\n') }
+      } catch (error) {
+        if (invocation.signal?.aborted) return { kind: 'error', text: `${ownerLabel} 命令已取消。` }
+        return { kind: 'error', text: error instanceof Error ? error.message : String(error) }
+      }
+    }
+    const applyBackendCommands = () => {
+      const wanted = new Map() // name → {backendId, command}
+      for (const [backendId, commands] of latestCommandsByBackend) {
+        for (const command of commands) {
+          if (command.name === 'agy' || wanted.has(command.name)) continue
+          wanted.set(command.name, { backendId, command })
+        }
+      }
+      for (const [name, disposer] of registered) {
+        if (wanted.has(name)) continue
+        try { disposer() } catch { /* already gone */ }
+        registered.delete(name)
+      }
+      for (const [name, { backendId, command }] of wanted) {
+        if (registered.has(name)) continue
+        const ownerLabel = backendId === 'antigravity-acp' ? 'AGY' : (acpAgents.find(a => a.id === backendId)?.label ?? backendId)
+        try {
+          const disposer = commandsService.register({
+            definitionId: `dsh-acp-agy-agents-hub:agentcmd:${backendId}:${name}`,
+            name,
+            description: `${command.description}${command.hint !== '' ? ` (${command.hint})` : ''} — ${ownerLabel} 接管会话时可用`,
+            async handler(invocation) { return runBoundCommand(backendId, command, invocation) },
+          })
+          registered.set(name, typeof disposer === 'function' ? disposer : () => {})
+        } catch { /* name already taken by another command: skip */ }
+      }
+    }
+    const listener = () => applyBackendCommands()
+    commandSyncListeners.add(listener)
+    applyBackendCommands()
+    targetCtx.effect(() => {
+      commandSyncListeners.delete(listener)
+      for (const [, disposer] of registered) {
+        try { disposer() } catch { /* already gone */ }
+      }
+      registered.clear()
+    }, 'dsh-agent-hub: agent slash-command binding')
+  }
+
   if (typeof ctx.inject === 'function') {
-    ctx.inject(['commands'], child => { mountAgyCommand(child, child.commands) })
+    ctx.inject(['commands'], child => {
+      mountAgyCommand(child, child.commands)
+      mountAgentCommandBinding(child, child.commands)
+    })
   } else if (typeof ctx.get === 'function') {
     mountAgyCommand(ctx, ctx.get('commands'))
+    mountAgentCommandBinding(ctx, ctx.get('commands'))
   }
 }

@@ -331,18 +331,22 @@
       // AGY popover extras: resumable conversation list + the agent's slash
       // commands (both fetched lazily only while the AGY popover is open).
       const agyPopoverOpen = popover?.kind === 'active' && activeAgent?.kind === 'agy'
+      const activeCmdBackend = activeAgent?.kind === 'agy' ? 'antigravity-acp' : (activeAgent?.kind === 'acp' ? activeAgent.id : '')
       useEffect(() => {
-        if (!agyPopoverOpen || sessionId === '') return undefined
+        if (popover?.kind !== 'active' || sessionId === '' || activeCmdBackend === '') return undefined
+        const wantAgySessions = activeAgent?.kind === 'agy'
         let cancelled = false
         const fetchExtras = async () => {
           try {
             const qs = `?sessionId=${encodeURIComponent(sessionId)}`
             const [sessionsInfo, commandsInfo] = await Promise.all([
-              getJson(`/agent-hub/agy-sessions${qs}`),
-              getJson(`/agent-hub/commands${qs}`).catch(() => ({ commands: [] })),
+              wantAgySessions
+                ? getJson(`/agent-hub/agy-sessions${qs}`)
+                : Promise.resolve(null),
+              getJson(`/agent-hub/commands${qs}&backend=${encodeURIComponent(activeCmdBackend)}`).catch(() => ({ commands: [] })),
             ])
             if (cancelled) return
-            setAgySessions(sessionsInfo)
+            if (sessionsInfo !== null) setAgySessions(sessionsInfo)
             setAgyCommands(Array.isArray(commandsInfo?.commands) ? commandsInfo.commands : [])
           } catch {
             if (!cancelled) setAgySessions({ error: '会话列表加载失败' })
@@ -350,7 +354,7 @@
         }
         fetchExtras()
         return () => { cancelled = true }
-      }, [agyPopoverOpen, sessionId])
+      }, [agyPopoverOpen, sessionId, activeCmdBackend])
 
       const applyHostResult = result => {
         if (result?.prefs !== undefined || result?.binding !== undefined) {
@@ -772,9 +776,9 @@
             : activeAgent?.kind === 'agy' && agySessions?.error
               ? h('div', { className: 'ahub-menu-empty' }, String(agySessions.error))
               : null,
-          activeAgent?.kind === 'agy' && agyCommands.length > 0
+          activeAgent?.kind !== 'native' && agyCommands.length > 0
             ? h('div', { className: 'ahub-cmds' },
-                h('span', { className: 'ahub-modes-label' }, '斜杠命令（点击复制）'),
+                h('span', { className: 'ahub-modes-label' }, `${activeAgent?.label ?? 'Agent'} 斜杠命令（已绑定为原生命令，点击复制）`),
                 h('div', { className: 'ahub-cmd-list' },
                   agyCommands.slice(0, 24).map(cmd => h('button', {
                     key: cmd.name,

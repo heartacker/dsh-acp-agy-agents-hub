@@ -433,10 +433,17 @@ export class AcpRuntime {
     // picker popover. Tolerant of both nesting shapes like onUpdate above.
     const kind = update?.sessionUpdate ?? update?.update?.sessionUpdate
     if (kind === 'available_commands_update') {
-      const rawCommands = update.commands ?? update.update?.commands
+      // Copilot 1.0.121 实测：字段名是 availableCommands（非规范里的
+      // commands），名字不带前导斜杠，参数提示在 input.hint。
+      const rawCommands = update.availableCommands ?? update.commands
+        ?? update.update?.availableCommands ?? update.update?.commands
       if (Array.isArray(rawCommands) && key !== undefined) {
         const commands = rawCommands
-          .map(c => ({ name: String(c?.name ?? ''), description: String(c?.description ?? '') }))
+          .map(c => ({
+            name: String(c?.name ?? '').replace(/^\/+/, ''),
+            description: String(c?.description ?? ''),
+            hint: String(c?.input?.hint ?? c?.hint ?? ''),
+          }))
           .filter(c => c.name !== '')
         if (commands.length > 0) this.sessionCommands.set(key, commands)
       }
