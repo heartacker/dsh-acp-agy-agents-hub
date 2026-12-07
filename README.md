@@ -21,6 +21,16 @@ DSH 原生模型很强，但你本机可能已经装好了更强的 Agent 引擎
 - 🖼️ **图片透传**：ACP 通道原生 base64 图片直传（视觉往返实测）
 - ♻️ **进程自治**：常驻 ACP 进程空闲 10 分钟自动回收，下次发消息自动拉起并 `session/load` 无缝续接
 
+## 🙏 打赏
+
+> [!TIP]
+> 开源靠爱发电，也可以靠投喂 —— 一点 token、一杯咖啡，都会变成下一行代码。
+
+| ⚡ 买点 token · 让 AI 写得更 6 | ☕ 请喝杯咖啡 · 给作者提提神 | 🌟 GitHub Sponsors |
+| :---: | :---: | :---: |
+| ![微信收款码 · 给 AI 买 token](docs/sponsor-wechat.png) | ![支付宝收款码 · 请作者喝咖啡](docs/sponsor-alipay.png) | ![GitHub Sponsors](docs/sponsor-qr.png) |
+| 微信扫一扫 | 支付宝扫一扫 | 访问 [sponsors/heartacker](https://github.com/sponsors/heartacker) |
+
 ## 大胶囊：当前窗口由谁接管
 
 composer 左侧的分段式胶囊，**亮谁就是谁在接管**（严格跟随当前会话的真实状态，双向同步）：
@@ -187,16 +197,6 @@ dsh plugin add dsh-acp-agy-agents-hub
 - 辅助 purpose（标题/摘要）走独立 plan-mode 会话（`dsh-agent-hub:aux`），仍有 token 成本
 - `--remote-agent` / `--remote-control`、`agy update` 等进程级/远端能力未接入
 - 外部斜杠命令与 DSH 已有命令同名时会跳过注册（可用 `bindSlashCommands: false` 整体关闭）
-
-## 🙏 打赏
-
-> [!TIP]
-> 开源靠爱发电，也可以靠投喂 —— 一点 token、一杯咖啡，都会变成下一行代码。
-
-| ⚡ 买点 token · 让 AI 写得更 6 | ☕ 请喝杯咖啡 · 给作者提提神 | 🌟 GitHub Sponsors |
-| :---: | :---: | :---: |
-| ![微信收款码 · 给 AI 买 token](docs/sponsor-wechat.png) | ![支付宝收款码 · 请作者喝咖啡](docs/sponsor-alipay.png) | ![GitHub Sponsors](docs/sponsor-qr.png) |
-| 微信扫一扫 | 支付宝扫一扫 | 访问 [sponsors/heartacker](https://github.com/sponsors/heartacker) |
 
 ## License
 
