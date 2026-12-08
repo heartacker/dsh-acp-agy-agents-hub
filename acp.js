@@ -26,9 +26,9 @@
  *   session/cancel (notify)   → best-effort abort of the active prompt.
  *   session/list              → {sessions:[{sessionId,cwd,title,updatedAt}]}
  *
- * Permission answers echo the option object verbatim ({outcome:'selected',
- * option:<full option>}); cancellation answers {outcome:{outcome:'cancelled'}}
- * which agy treats as a deny.
+ * Permission answers send {outcome:'selected', optionId:<string>};
+ * cancellation answers {outcome:{outcome:'cancelled'}} which agy treats as
+ * a deny.
  *
  * GitHub Copilot CLI (`copilot --acp`) reuses this runtime via two options
  * (wire facts captured in .dsh-debug/probe-copilot-acp2.mjs):
@@ -271,6 +271,57 @@ export function chunkText(content) {
 }
 
 /**
+ * Fold captured session/load replay frames into display turns for the history
+ * viewer: consecutive user/agent/thought chunks merge into one turn; tool_call
+ * and tool_call_update collapse per toolCallId (last status/title wins).
+ * Tolerates the flat and nested update shapes like onUpdate in prompt().
+ * @param frames Captured session/update notification params.
+ * @returns Array of { role: 'user'|'agent'|'thought'|'tool', text?, name?, title?, status?, rawOutput? }.
+ */
+function transcriptFromFrames(frames) {
+  const turns = []
+  const tools = new Map()
+  const append = (role, text) => {
+    if (text === '') return
+    const last = turns[turns.length - 1]
+    if (last !== undefined && last.role === role) last.text += text
+    else turns.push({ role, text })
+  }
+  for (const params of frames) {
+    const update = params?.update ?? params ?? {}
+    const kind = update.sessionUpdate ?? update.update?.sessionUpdate
+    if (kind === 'user_message_chunk') {
+      append('user', chunkText(update.content ?? update.update?.content))
+    } else if (kind === 'agent_message_chunk') {
+      append('agent', chunkText(update.content ?? update.update?.content))
+    } else if (kind === 'agent_thought_chunk') {
+      append('thought', chunkText(update.content ?? update.update?.content))
+    } else if (kind === 'tool_call' || kind === 'tool_call_update') {
+      const id = String(update.toolCallId ?? '')
+      if (id === '') continue
+      const existing = tools.get(id)
+      if (existing === undefined) {
+        const turn = {
+          role: 'tool',
+          toolCallId: id,
+          name: typeof update.name === 'string' ? update.name : '',
+          title: typeof update.title === 'string' ? update.title : '',
+          status: typeof update.status === 'string' ? update.status : '',
+          rawOutput: typeof update.rawOutput === 'string' ? update.rawOutput : '',
+        }
+        tools.set(id, turn)
+        turns.push(turn)
+      } else {
+        if (typeof update.status === 'string' && update.status !== '') existing.status = update.status
+        if (typeof update.title === 'string' && update.title !== '') existing.title = update.title
+        if (typeof update.rawOutput === 'string' && update.rawOutput !== '') existing.rawOutput = update.rawOutput
+      }
+    }
+  }
+  return turns
+}
+
+/**
  * Session registry + shared connection owner. One AcpRuntime per plugin
  * instance manages one agent process; sessions are keyed by the caller's
  * stable key (DSH SessionId).
@@ -289,6 +340,8 @@ export class AcpRuntime {
     this.logger = options.logger
     this.onSessionUpdate = options.onSessionUpdate ?? (() => {})
     this.permissionBroker = options.permissionBroker ?? null // async (update, context) => 'allow' | 'deny'
+    /** (acpSessionId, how:'new'|'load') — fires when this runtime creates or adopts a conversation. */
+    this.onConversation = typeof options.onConversation === 'function' ? options.onConversation : null
     this.connection = null
     this.initializePromise = null
     /** key → {acpSessionId, cwd, catalog} */
@@ -297,6 +350,12 @@ export class AcpRuntime {
     this.byAcpId = new Map()
     /** acpSessionId currently running session/load (suppresses history replay notifications). */
     this.loadingSessions = new Set()
+    /** acpSessionId → { frames: [] } while fetchHistory() captures a session/load replay. */
+    this.historyCaptures = new Map()
+    /** Serializes fetchHistory() loads so two replay captures never interleave. */
+    this.historyTail = Promise.resolve()
+    /** acpSessionIds currently running session/prompt (prevents fetchHistory from interrupting active turns). */
+    this.activePrompts = new Set()
     /** Last non-empty catalog observed on this runtime for session/load fallback. */
     this.lastCatalog = null
     /** key → AbortSignal of the prompt currently running for that key */
@@ -333,6 +392,7 @@ export class AcpRuntime {
         this.sessions.clear()
         this.byAcpId.clear()
         this.loadingSessions.clear()
+        this.activePrompts.clear()
         this.stopIdleMonitor()
         conn.kill()
       }
@@ -419,13 +479,19 @@ export class AcpRuntime {
     this.sessions.clear()
     this.byAcpId.clear()
     this.loadingSessions.clear()
+    this.activePrompts.clear()
     this.sessionCommands.clear()
     this.log('warn', 'connection closed; session registry cleared')
   }
 
   handleNotification(connection, message) {
     const params = message.params ?? {}
-    if (typeof params.sessionId === 'string' && this.loadingSessions.has(params.sessionId)) return
+    if (typeof params.sessionId === 'string') {
+      // fetchHistory() captures this session's replay instead of dropping it.
+      const capture = this.historyCaptures.get(params.sessionId)
+      if (capture !== undefined) { capture.frames.push(params); return }
+      if (this.loadingSessions.has(params.sessionId)) return
+    }
     const key = this.byAcpId.get(params.sessionId)
     const update = params.update ?? params
     // available_commands_update: the agent's slash-command catalog for this
@@ -458,6 +524,51 @@ export class AcpRuntime {
     return this.sessionCommands.get(key) ?? []
   }
 
+  /**
+   * Load a saved conversation purely to read back its replayed history: agy's
+   * session/load re-sends the prior transcript as session/update notifications
+   * (user/agent/thought chunks + tool calls), which the capture buffer collects
+   * instead of the usual load-time suppression. The loaded session is NOT
+   * registered in this.sessions/byAcpId, so live bindings are untouched, and
+   * loads are serialized so two captures never interleave frames.
+   * @param sessionId Saved conversation id from session/list.
+   * @param cwd Workspace the conversation ran in (best effort).
+   * @returns Normalized transcript turns for the history viewer.
+   */
+  async fetchHistory(sessionId, cwd) {
+    await this.ensure()
+    if (typeof sessionId !== 'string' || sessionId.trim() === '') throw new Error('dsh-agent-hub: fetchHistory requires a sessionId')
+    if (this.agentCapabilities?.loadSession !== true) throw new Error('dsh-agent-hub: agent cannot load sessions')
+    if (this.activePrompts.has(sessionId)) {
+      throw new Error('dsh-agent-hub: session is currently running; wait for the turn to finish before loading history')
+    }
+    const run = this.historyTail.then(async () => {
+      if (this.activePrompts.has(sessionId)) {
+        throw new Error('dsh-agent-hub: session is currently running; wait for the turn to finish before loading history')
+      }
+      const capture = { frames: [] }
+      this.historyCaptures.set(sessionId, capture)
+      try {
+        await this.connection.request('session/load', {
+          sessionId,
+          cwd: typeof cwd === 'string' && cwd !== '' ? cwd : process.cwd(),
+          mcpServers: [],
+        }, { label: 'session/load (history)', timeoutMs: 60_000 })
+        // Replay frames stream in around the response; drain until quiet.
+        let seen = -1
+        for (let i = 0; i < 8 && capture.frames.length !== seen; i++) {
+          seen = capture.frames.length
+          await new Promise(resolve => setTimeout(resolve, 350))
+        }
+        return transcriptFromFrames(capture.frames)
+      } finally {
+        this.historyCaptures.delete(sessionId)
+      }
+    })
+    this.historyTail = run.then(() => undefined, () => undefined)
+    return run
+  }
+
   /** session/request_permission → permission broker → JSON-RPC response. */
   async handleServerRequest(connection, message) {
     if (message.method !== 'session/request_permission') {
@@ -485,7 +596,11 @@ export class AcpRuntime {
         })
       } catch { /* connection died mid-request */ }
     }
-    const denyOutcome = () => (denyOption !== undefined ? { outcome: 'selected', option: denyOption } : { outcome: 'cancelled' })
+    const denyOutcome = () => (
+      typeof denyOption?.optionId === 'string' && denyOption.optionId !== ''
+        ? { outcome: 'selected', optionId: denyOption.optionId }
+        : { outcome: 'cancelled' }
+    )
     if (this.permissionBroker === null) {
       // No broker installed: deny (fail-closed, mirrors the direct bridge).
       answer(denyOutcome())
@@ -508,9 +623,8 @@ export class AcpRuntime {
     } catch {
       decision = 'deny'
     }
-    if (decision === 'allow' && allowOption !== undefined) {
-      // Echo the option object verbatim — optionId/name/kind as the server sent them.
-      answer({ outcome: 'selected', option: allowOption })
+    if (decision === 'allow' && typeof allowOption?.optionId === 'string' && allowOption.optionId !== '') {
+      answer({ outcome: 'selected', optionId: allowOption.optionId })
     } else {
       answer(denyOutcome())
       this.log('info', `permission denied for ${toolName}`)
@@ -568,6 +682,7 @@ export class AcpRuntime {
         }
         this.sessions.set(key, entry)
         this.byAcpId.set(resumeSessionId, key)
+        if (this.onConversation !== null) { try { this.onConversation(resumeSessionId, 'load') } catch { /* listener error */ } }
         return entry
       } catch (error) {
         this.log('warn', `session/load ${resumeSessionId} failed, falling back to session/new: ${error instanceof Error ? error.message : String(error)}`)
@@ -581,6 +696,7 @@ export class AcpRuntime {
     }, { label: 'session/new', timeoutMs: 120_000 })
     const acpSessionId = String(result?.sessionId ?? '')
     if (acpSessionId === '') throw new Error('dsh-agent-hub: session/new returned no sessionId')
+    if (this.onConversation !== null) { try { this.onConversation(acpSessionId, 'new') } catch { /* listener error */ } }
     const entry = {
       acpSessionId,
       cwd: effectiveCwd,
@@ -724,6 +840,7 @@ export class AcpRuntime {
     }
     signal?.addEventListener('abort', onAbort, { once: true })
 
+    this.activePrompts.add(acpSessionId)
     const promptPromise = this.connection
       .request('session/prompt', { sessionId: acpSessionId, prompt: promptBlocks }, { label: 'session/prompt', timeoutMs: 0 })
       .then(
@@ -760,6 +877,7 @@ export class AcpRuntime {
       if (failure !== undefined && failure !== null) throw failure
       return { type: 'done', stopReason: 'end_turn', usage: undefined }
     } finally {
+      this.activePrompts.delete(acpSessionId)
       signal?.removeEventListener('abort', onAbort)
       this.activeSignals.delete(key)
       unsubscribe()
@@ -809,6 +927,7 @@ export class AcpRuntime {
     this.sessions.clear()
     this.byAcpId.clear()
     this.loadingSessions.clear()
+    this.activePrompts.clear()
     this.sessionQueues.clear()
     this.sessionCommands.clear()
   }

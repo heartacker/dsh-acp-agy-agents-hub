@@ -93,7 +93,7 @@ function normalizeAgentCommandList(raw) {
 /** Cordis plugin id used by loader diagnostics. */
 export const name = 'tool-agent-hub'
 // Pure helpers exported for tests.
-export { summarizeTurn, parseModels, parseConversations, parseUsage, parseMcp, parseCompact, lastUserText, buildPromptFromMessages, lastUserImageRefs, isHubProvider, ownerOfProvider, renderTurn, runAgy, AGY_MODES, AGY_EFFORTS, normalizeAgentCommandList }
+export { summarizeTurn, parseModels, parseConversations, parseUsage, parseMcp, parseCompact, lastUserText, extractCwdFromMessages, buildPromptFromMessages, lastUserImageRefs, isHubProvider, ownerOfProvider, renderTurn, runAgy, AGY_MODES, AGY_EFFORTS, normalizeAgentCommandList }
 
 /** loader (module importer), tools (registration), systemPrompt (guidance). */
 export const inject = ['loader', 'tools', 'systemPrompt']
@@ -468,6 +468,30 @@ function extractMessageText(message) {
 }
 
 /**
+ * Extract the latest `Current working directory: "..."` from DSH system
+ * reminder messages (used when host session services do not expose cwd).
+ */
+function extractCwdFromMessages(messages) {
+  if (!Array.isArray(messages)) return undefined
+  const pattern = /Current working directory:\s*"((?:[^"\\]|\\.)+)"/g
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const text = extractMessageText(messages[i])
+    if (text === '') continue
+    let lastMatch = null
+    pattern.lastIndex = 0
+    for (let m; (m = pattern.exec(text)) !== null;) {
+      lastMatch = m[1]
+    }
+    if (lastMatch === null) continue
+    try {
+      const candidate = JSON.parse(`"${lastMatch}"`).trim()
+      if (candidate !== '' && isAbsolute(candidate)) return candidate
+    } catch { /* ignore malformed escape */ }
+  }
+  return undefined
+}
+
+/**
  * Locate the contiguous trailing block of `role: 'user'` messages in an LLM
  * message list. DSH appends synthetic `role: 'user'` frames (such as
  * `Time sampled while preparing turn ...` or `[model changed: ...]`) or
@@ -800,8 +824,8 @@ export async function apply(ctx, config) {
   /** Cached `agy models` result for the UI picker & LLM provider (5 minute TTL). */
   let modelsCache = { at: 0, models: [] }
   let modelsInFlight = null
-  async function getCachedModels(signal) {
-    if (Date.now() - modelsCache.at <= 5 * 60_000 && modelsCache.models.length > 0) {
+  async function getCachedModels(signal, options = {}) {
+    if (options?.force !== true && Date.now() - modelsCache.at <= 5 * 60_000 && modelsCache.models.length > 0) {
       return modelsCache.models
     }
     if (modelsInFlight !== null) return await modelsInFlight
@@ -954,6 +978,64 @@ export async function apply(ctx, config) {
   const getSessionBinding = sessionId => (
     typeof sessionId === 'string' && sessionId !== '' ? (sessionBindings.get(sessionId) ?? null) : null
   )
+  /**
+   * DSH-owned external conversations, per agent space ('agy' merges the
+   * direct --conversation ids and antigravity-acp session ids — one id
+   * space). Every conversation DSH creates, resumes, or binds is marked
+   * here so the history picker can filter to conversations the user ran
+   * in a real terminal, hiding DSH's own dispatch/takeover noise.
+   */
+  const OWNED_FILE = join(settings.stateDir, 'agent-hub-owned.json')
+  const ownedConvs = new Map() // space key → Map(convId → { origin, at })
+  const ownedSpaceOf = backendId => (backendId === 'antigravity-acp' || backendId === 'direct' ? 'agy' : backendId)
+  let ownedTimer = null
+  const persistOwnedSoon = () => {
+    if (ownedTimer !== null) return
+    ownedTimer = setTimeout(() => {
+      ownedTimer = null
+      try {
+        writeFileSync(OWNED_FILE, JSON.stringify(Object.fromEntries([...ownedConvs].map(([k, m]) => [k, Object.fromEntries(m)])), null, 2))
+      } catch { /* best effort */ }
+    }, 250)
+  }
+  const markOwnedConv = (backendId, convId, origin) => {
+    if (typeof convId !== 'string' || convId.trim() === '') return
+    const key = ownedSpaceOf(backendId)
+    let bucket = ownedConvs.get(key)
+    if (bucket === undefined) { bucket = new Map(); ownedConvs.set(key, bucket) }
+    const prev = bucket.get(convId)
+    bucket.set(convId, {
+      origin: typeof origin === 'string' && origin !== '' ? origin : (prev?.origin ?? 'dsh'),
+      at: Date.now(),
+    })
+    if (bucket.size > 2000) {
+      const oldest = [...bucket.entries()].sort((a, b) => a[1].at - b[1].at)
+      for (let i = 0; i < oldest.length - 2000; i++) bucket.delete(oldest[i][0])
+    }
+    persistOwnedSoon()
+  }
+  try {
+    const storedOwned = JSON.parse(readFileSync(OWNED_FILE, 'utf8'))
+    for (const [space, entries] of Object.entries(storedOwned ?? {})) {
+      if (entries === null || typeof entries !== 'object') continue
+      const bucket = new Map()
+      for (const [id, meta] of Object.entries(entries)) {
+        if (typeof id === 'string' && id !== '' && meta !== null && typeof meta === 'object') {
+          bucket.set(id, { origin: String(meta.origin ?? 'dsh'), at: Number(meta.at ?? 0) || 0 })
+        }
+      }
+      if (bucket.size > 0) ownedConvs.set(space, bucket)
+    }
+  } catch { /* fresh state */ }
+  // Seed from the persisted bindings so pre-registry DSH conversations filter too.
+  for (const [, convId] of sessionConvMap) markOwnedConv('direct', convId, 'bind')
+  for (const [, binding] of sessionBindings) {
+    if (typeof binding?.directConvId === 'string' && binding.directConvId !== '') markOwnedConv('direct', binding.directConvId, 'bind')
+    for (const [backendId, convId] of Object.entries(binding?.acpSessions ?? {})) {
+      if (typeof convId === 'string' && convId !== '') markOwnedConv(backendId, convId, 'bind')
+    }
+  }
+
   const upsertSessionBinding = (sessionId, patch) => {
     if (typeof sessionId !== 'string' || sessionId === '') return null
     const prev = sessionBindings.get(sessionId) ?? {
@@ -1004,6 +1086,10 @@ export async function apply(ctx, config) {
       updatedAt: Date.now(),
     }
     sessionBindings.set(sessionId, next)
+    if (next.directConvId !== '') markOwnedConv('direct', next.directConvId, 'bind')
+    for (const [backendId, convId] of Object.entries(next.acpSessions)) {
+      if (typeof convId === 'string' && convId !== '') markOwnedConv(backendId, convId, 'bind')
+    }
     persistBindingsSoon()
     return next
   }
@@ -1118,6 +1204,7 @@ export async function apply(ctx, config) {
           ?? update.update?.availableCommands ?? update.update?.commands
         if (Array.isArray(raw)) announceAgentCommands(backendId, raw)
       },
+      onConversation: (convId, how) => markOwnedConv(backendId, convId, how === 'load' ? 'resume' : 'acp'),
       ...runtimeOptions,
     })
     acpRuntimes.set(backendId, runtime)
@@ -1143,11 +1230,11 @@ export async function apply(ctx, config) {
    */
   const agentCatalogCaches = new Map()
   const catalogInFlight = new Map()
-  async function getAgentCatalog(backendId) {
+  async function getAgentCatalog(backendId, options = {}) {
     const runtime = acpRuntimes.get(backendId)
     if (runtime === undefined) return { at: 0, catalog: null, error: `dsh-agent-hub: unknown acp backend "${backendId}"` }
     const existing = agentCatalogCaches.get(backendId)
-    if (existing !== undefined && existing.catalog !== null && Date.now() - existing.at <= 5 * 60_000) {
+    if (options?.force !== true && existing !== undefined && existing.catalog !== null && Date.now() - existing.at <= 5 * 60_000) {
       return existing
     }
     const inflight = catalogInFlight.get(backendId)
@@ -1166,6 +1253,47 @@ export async function apply(ctx, config) {
     catalogInFlight.set(backendId, pending)
     return await pending
   }
+
+  /**
+   * Disk-backed catalog snapshot so the takeover capsule paints complete
+   * at first load: the last known direct model list and ACP catalogs are
+   * seeded at boot (stale) and revalidated in the background — /agents
+   * answers instantly and flags stale:true while probes catch up.
+   */
+  const CATALOG_TTL_MS = 5 * 60_000
+  const CATALOGS_FILE = join(settings.stateDir, 'agent-hub-catalogs.json')
+  let catalogsTimer = null
+  const persistCatalogsSoon = () => {
+    if (catalogsTimer !== null) return
+    catalogsTimer = setTimeout(() => {
+      catalogsTimer = null
+      try {
+        const direct = modelsCache.models.length > 0 ? { at: modelsCache.at, models: modelsCache.models } : null
+        const acp = {}
+        for (const [id, cache] of agentCatalogCaches) {
+          if (cache?.catalog != null) acp[id] = { at: cache.at, catalog: cache.catalog }
+        }
+        writeFileSync(CATALOGS_FILE, JSON.stringify({ direct, acp }, null, 2))
+      } catch { /* best effort */ }
+    }, 500)
+  }
+  try {
+    const storedCatalogs = JSON.parse(readFileSync(CATALOGS_FILE, 'utf8'))
+    if (Array.isArray(storedCatalogs?.direct?.models) && storedCatalogs.direct.models.length > 0) {
+      modelsCache = { at: Number(storedCatalogs.direct.at ?? 0) || 0, models: storedCatalogs.direct.models }
+    }
+    for (const [id, entry] of Object.entries(storedCatalogs?.acp ?? {})) {
+      if (entry?.catalog != null && acpRuntimes.has(id)) {
+        agentCatalogCaches.set(id, { at: Number(entry.at ?? 0) || 0, catalog: entry.catalog, error: '' })
+      }
+    }
+  } catch { /* fresh state */ }
+  // Background warm-up: probe every backend shortly after boot so the
+  // first capsule paint is complete even before any UI request arrives.
+  setTimeout(() => {
+    getCachedModels().then(() => persistCatalogsSoon(), () => {})
+    for (const id of acpRuntimes.keys()) getAgentCatalog(id).then(() => persistCatalogsSoon(), () => {})
+  }, 2_000)
 
   const webServer = typeof ctx.get === 'function' ? ctx.get('webServer') : undefined
   const connection = typeof ctx.get === 'function' ? ctx.get('connection') : undefined
@@ -1272,11 +1400,31 @@ export async function apply(ctx, config) {
           sessionId = new URL(req.url ?? '', 'http://127.0.0.1').searchParams.get('sessionId')?.trim() ?? ''
         } catch { /* ignore malformed url */ }
         const acpBackendIds = ['antigravity-acp', ...acpAgents.map(agent => agent.id)]
-        const [directModels, ...acpCatalogs] = await Promise.all([
-          getCachedModels().catch(() => []),
-          ...acpBackendIds.map(id => getAgentCatalog(id)),
-        ])
+        // refresh=1 (capsule middle-click): bypass every cache and re-probe
+        // synchronously, then answer with the fresh catalogs.
+        let forceCatalogRefresh = false
+        try {
+          forceCatalogRefresh = new URL(req.url ?? '', 'http://127.0.0.1').searchParams.get('refresh') === '1'
+        } catch { /* ignore malformed url */ }
+        if (forceCatalogRefresh) {
+          await Promise.all([
+            getCachedModels(undefined, { force: true }).catch(() => {}),
+            ...acpBackendIds.map(id => getAgentCatalog(id, { force: true })),
+          ])
+          persistCatalogsSoon()
+        }
+        // Stale-while-revalidate: answer immediately from the last known
+        // catalogs (disk-seeded at boot); refresh anything older than the
+        // TTL in the background and flag stale:true so the client re-polls.
+        const directModels = modelsCache.models
+        const acpCatalogs = acpBackendIds.map(id => agentCatalogCaches.get(id) ?? { at: 0, catalog: null, error: '' })
         const [agyCatalog, ...agentCatalogs] = acpCatalogs
+        const catalogsFresh = directModels.length > 0
+          && acpCatalogs.every(cache => cache?.catalog !== null && cache.at > 0 && Date.now() - cache.at <= CATALOG_TTL_MS)
+        if (!catalogsFresh) {
+          getCachedModels().then(() => persistCatalogsSoon(), () => {})
+          for (const id of acpBackendIds) getAgentCatalog(id).then(() => persistCatalogsSoon(), () => {})
+        }
         const agyDirectModels = directModels.map(m => ({ id: m.id, label: m.label }))
         const agyDirectModes = [...AGY_MODES].map(id => ({ id, label: id }))
         const agyAcpModels = agyCatalog.catalog?.models ?? []
@@ -1400,6 +1548,7 @@ export async function apply(ctx, config) {
           prefs,
           agentInfo: acpRuntimes.get('antigravity-acp')?.agentInfo ?? null,
           permissions: settings.permissions,
+          stale: !catalogsFresh,
         })
       },
     }), 'dsh-agent-hub: GET /agent-hub/agents')
@@ -1630,10 +1779,71 @@ export async function apply(ctx, config) {
       },
     }), 'dsh-agent-hub: POST /agent-hub/cancel')
     /**
-     * GET /agent-hub/agy-sessions?sessionId=&cwd=&limit=
-     * Lists agy's saved conversations for the resume picker. Prefers ACP
-     * session/list (carries cwd for workspace filtering); falls back to
-     * `agy conversations list` (no cwd) when the ACP server is unavailable.
+     * agy conversation list with a stale-while-revalidate cache: repeated
+     * popover opens answer instantly while a background refresh runs once
+     * the TTL lapses — no per-open ACP ensure()/session/list round trip,
+     * no agy CLI spawn when the ACP server is down (last known list is
+     * served instead). refresh=1 forces a synchronous refetch.
+     */
+    const agyListCache = { at: 0, rows: [], source: 'acp', has: false, inflight: null }
+    const AGY_LIST_TTL_MS = 20_000
+    const fetchAgyList = async () => {
+      try {
+        const runtime = acpRuntimes.get('antigravity-acp')
+        if (runtime !== undefined) {
+          const conn = await runtime.ensure()
+          const result = await conn.request('session/list', {}, { label: 'session/list', timeoutMs: 30_000 })
+          const rows = (Array.isArray(result?.sessions) ? result.sessions : [])
+            .map(row => ({
+              id: String(row?.sessionId ?? ''),
+              cwd: String(row?.cwd ?? ''),
+              title: String(row?.title ?? ''),
+              updatedAt: String(row?.updatedAt ?? ''),
+            }))
+            .filter(row => row.id !== '')
+          if (rows.length > 0) return { rows, source: 'acp' }
+        }
+      } catch { /* ACP down: fall back to the CLI list below */ }
+      const closed = await runAgy({ executable: settings.cli, args: ['conversations', 'list', '--limit', '100'] }, { cwd: process.cwd(), signal: undefined })
+      return {
+        rows: parseConversations(closed.stdout ?? '')
+          .map(row => ({ id: row.id, cwd: '', title: row.title, updatedAt: row.modified })),
+        source: 'cli',
+      }
+    }
+    const agyListWithCache = async force => {
+      if (!force && agyListCache.has && Date.now() - agyListCache.at < AGY_LIST_TTL_MS) {
+        return { rows: agyListCache.rows, source: agyListCache.source }
+      }
+      if (force || !agyListCache.has) {
+        const load = agyListCache.inflight ?? fetchAgyList()
+        agyListCache.inflight = load
+        try {
+          const next = await load
+          agyListCache.rows = next.rows
+          agyListCache.source = next.source
+          agyListCache.at = Date.now()
+          agyListCache.has = true
+          return next
+        } finally {
+          if (agyListCache.inflight === load) agyListCache.inflight = null
+        }
+      }
+      // stale: answer immediately, refresh in the background
+      if (agyListCache.inflight === null) {
+        agyListCache.inflight = fetchAgyList().then(next => {
+          agyListCache.rows = next.rows
+          agyListCache.source = next.source
+          agyListCache.at = Date.now()
+        }).catch(() => {}).finally(() => { agyListCache.inflight = null })
+      }
+      return { rows: agyListCache.rows, source: agyListCache.source }
+    }
+    /**
+     * GET /agent-hub/agy-sessions?sessionId=&cwd=&limit=&all=&refresh=
+     * Lists agy's saved conversations for the resume picker (cached, see
+     * agyListWithCache). all=1 keeps DSH-owned rows for the client-side
+     * toggle; refresh=1 bypasses the cache for a synchronous refetch.
      */
     ctx.effect(() => webServer.register({
       kind: 'exact',
@@ -1651,48 +1861,45 @@ export async function apply(ctx, config) {
           let sessions = []
           let source = 'acp'
           try {
-            const runtime = acpRuntimes.get('antigravity-acp')
-            if (runtime !== undefined) {
-              const conn = await runtime.ensure()
-              const result = await conn.request('session/list', {}, { label: 'session/list', timeoutMs: 30_000 })
-              const rows = Array.isArray(result?.sessions) ? result.sessions : []
-              sessions = rows
-                .map(row => ({
-                  id: String(row?.sessionId ?? ''),
-                  cwd: String(row?.cwd ?? ''),
-                  title: String(row?.title ?? ''),
-                  updatedAt: String(row?.updatedAt ?? ''),
-                }))
-                .filter(row => row.id !== '')
-            }
-          } catch { /* ACP down: fall back to the CLI list below */ }
-          if (sessions.length === 0) {
-            source = 'cli'
-            try {
-              const closed = await runAgy({ executable: settings.cli, args: ['conversations', 'list', '--limit', String(limit)] }, { cwd, signal: undefined })
-              sessions = parseConversations(closed.stdout ?? '')
-                .map(row => ({ id: row.id, cwd: '', title: row.title, updatedAt: row.modified }))
-            } catch (error) {
-              return sendJson(res, 502, { error: `agy conversations list failed: ${error instanceof Error ? error.message : String(error)}` })
-            }
+            const list = await agyListWithCache(url.searchParams.get('refresh') === '1')
+            sessions = list.rows
+            source = list.source
+          } catch (error) {
+            return sendJson(res, 502, { error: `agy conversations list failed: ${error instanceof Error ? error.message : String(error)}` })
           }
           const normalizeCwd = value => String(value ?? '')
             .replace(/^\//, '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
           const target = normalizeCwd(cwd)
+          const binding = sid !== '' ? getSessionBinding(sid) : null
+          const currentDirect = binding?.directConvId ?? sessionConvMap.get(sid) ?? ''
+          const currentAcp = binding?.acpSessions?.['antigravity-acp'] ?? ''
+          const ownedBucket = ownedConvs.get('agy')
           const decorated = sessions
-            .map(row => ({ ...row, cwdMatch: target !== '' && normalizeCwd(row.cwd) === target }))
+            .map(row => {
+              const owned = ownedBucket?.get(row.id)
+              return {
+                ...row,
+                cwdMatch: target !== '' && normalizeCwd(row.cwd) === target,
+                owned: owned !== undefined,
+                origin: owned?.origin ?? '',
+              }
+            })
             .sort((a, b) => (Number(b.cwdMatch) - Number(a.cwdMatch)) || (b.updatedAt > a.updatedAt ? 1 : a.updatedAt < b.updatedAt ? -1 : 0))
             .slice(0, limit)
-          const binding = sid !== '' ? getSessionBinding(sid) : null
+          const ownedCount = decorated.reduce((n, row) => n + (row.owned ? 1 : 0), 0)
+          const visible = url.searchParams.get('all') === '1'
+            ? decorated
+            : decorated.filter(row => !row.owned || row.id === currentDirect || row.id === currentAcp)
           sendJson(res, 200, {
             source,
             cwd,
             limit,
+            ownedCount,
             current: {
-              direct: binding?.directConvId ?? sessionConvMap.get(sid) ?? '',
-              acp: binding?.acpSessions?.['antigravity-acp'] ?? '',
+              direct: currentDirect,
+              acp: currentAcp,
             },
-            sessions: decorated,
+            sessions: visible,
           })
         })().catch(error => sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) }))
       },
@@ -1746,6 +1953,102 @@ export async function apply(ctx, config) {
         })
       },
     }), 'dsh-agent-hub: POST /agent-hub/resume')
+    /**
+     * GET /agent-hub/history?convId=&cwd=
+     * Replays a saved agy conversation's transcript for the resume picker's
+     * history viewer: one throwaway session/load whose replay frames are
+     * captured (not suppressed) and folded into display turns. Always rides
+     * the ACP backend; the caller's live session bindings are untouched.
+     */
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/agent-hub/history',
+      handler: (req, res) => {
+        const rejection = guard(req)
+        if (rejection !== undefined) { res.statusCode = rejection; res.end(); return }
+        if (req.method !== 'GET') { sendJson(res, 405, { error: 'GET only' }); return }
+        ;(async () => {
+          const url = new URL(req.url, 'http://localhost')
+          const convId = (url.searchParams.get('convId') ?? '').trim()
+          const cwd = (url.searchParams.get('cwd') ?? '').trim()
+          if (convId === '') return sendJson(res, 400, { error: 'convId is required' })
+          const runtime = acpRuntimes.get('antigravity-acp')
+          if (runtime === undefined) return sendJson(res, 503, { error: 'antigravity-acp backend unavailable' })
+          const turns = await runtime.fetchHistory(convId, cwd)
+          sendJson(res, 200, { convId, turns })
+        })().catch(error => sendJson(res, 502, { error: 'history replay failed: ' + (error instanceof Error ? error.message : String(error)) }))
+      },
+    }), 'dsh-agent-hub: GET /agent-hub/history')
+    /**
+     * GET /agent-hub/icon?id=dsh|agy|copilot
+     * Official segment icons for the takeover capsule, fetched once per
+     * process and cached in memory: dsh prefers this install's own
+     * resources/icon.png (falling back to deepseek.com's favicon), agy and
+     * copilot ride Google's favicon service of their official domains.
+     * Any failure answers 404 and the client falls back to inline glyphs.
+     */
+    const segmentIcons = new Map()
+    const readRemoteIcon = async (url) => {
+      const response = await fetch(url, { signal: AbortSignal.timeout(10_000) })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const body = Buffer.from(await response.arrayBuffer())
+      if (body.byteLength === 0) throw new Error('empty icon body')
+      const type = String(response.headers.get('content-type') ?? 'image/png').split(';', 1)[0].trim()
+      if (!/^image\//.test(type)) throw new Error(`unexpected icon content-type ${type}`)
+      return { body, type }
+    }
+    const localDshIcon = () => {
+      const candidates = []
+      if (typeof process.resourcesPath === 'string' && process.resourcesPath !== '') {
+        candidates.push(join(process.resourcesPath, 'icon.png'))
+      }
+      try { candidates.push(resolve(shippedScope(), '..', '..', '..', '..', 'icon.png')) } catch { /* scope unavailable */ }
+      for (const file of candidates) {
+        try {
+          const body = readFileSync(file)
+          if (body.byteLength > 0) return { body, type: 'image/png' }
+        } catch { /* try the next candidate */ }
+      }
+      return null
+    }
+    const SEGMENT_ICON_SOURCES = {
+      dsh: async () => localDshIcon()
+        ?? await readRemoteIcon('https://www.google.com/s2/favicons?domain=deepseek.com&sz=128'),
+      agy: () => readRemoteIcon('https://www.google.com/s2/favicons?domain=antigravity.google&sz=128'),
+      copilot: () => readRemoteIcon('https://www.google.com/s2/favicons?domain=github.com&sz=128'),
+    }
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/agent-hub/icon',
+      handler: (req, res) => {
+        const rejection = guard(req)
+        if (rejection !== undefined) { res.statusCode = rejection; res.end(); return }
+        if (req.method !== 'GET' && req.method !== 'HEAD') { res.statusCode = 405; res.end(); return }
+        ;(async () => {
+          const url = new URL(req.url, 'http://localhost')
+          const id = (url.searchParams.get('id') ?? '').trim()
+          const source = SEGMENT_ICON_SOURCES[id]
+          if (source === undefined) { res.statusCode = 404; res.end(); return }
+          let icon = segmentIcons.get(id)
+          if (icon === undefined) {
+            try {
+              icon = await source()
+              segmentIcons.set(id, icon)
+            } catch {
+              res.statusCode = 404
+              res.end()
+              return
+            }
+          }
+          res.writeHead(200, {
+            'content-type': icon.type,
+            'content-length': String(icon.body.byteLength),
+            'cache-control': 'private, max-age=86400',
+          })
+          res.end(req.method === 'HEAD' ? undefined : icon.body)
+        })().catch(() => { res.statusCode = 500; res.end() })
+      },
+    }), 'dsh-agent-hub: GET /agent-hub/icon')
     /**
      * GET /agent-hub/commands?sessionId=
      * Slash commands the ACP agent last advertised for this session
@@ -2113,7 +2416,8 @@ export async function apply(ctx, config) {
       const agentName = nonBlank(args.agent_name)
       const project = nonBlank(args.project)
       const sessionSettings = nonBlank(args.settings)
-      return await turn({
+      if (conversationId !== undefined) markOwnedConv('direct', conversationId, 'tool')
+      const toolResult = await turn({
         prompt,
         ...(conversationId !== undefined ? { conversationId } : {}),
         ...(workspace !== undefined ? { workspace } : {}),
@@ -2132,6 +2436,10 @@ export async function apply(ctx, config) {
         callId: typeof exec?.callId === 'string' ? exec.callId : undefined,
         signal: exec?.signal,
       })
+      if (typeof toolResult?.conversation_id === 'string' && toolResult.conversation_id !== '') {
+        markOwnedConv('direct', toolResult.conversation_id, 'tool')
+      }
+      return toolResult
     },
     presentCall: args => ({
       card: 'terminal',
@@ -2543,14 +2851,19 @@ export async function apply(ctx, config) {
     }
   }
 
-  const resolveSessionCwd = sessionId => {
+  const resolveSessionCwd = (sessionId, messages) => {
     try {
       const agent = resolveSessionAgent(sessionId)
       const agentCwd = agent?.session?.cwd ?? agent?.options?.cwd
       if (typeof agentCwd === 'string' && agentCwd !== '') return agentCwd
       const sessions = typeof ctx.get === 'function' ? ctx.get('sessions') : undefined
       const info = sessionId !== undefined ? (sessions?.get?.(sessionId) ?? sessions?.list?.getSnapshot?.()?.byId?.[sessionId]) : undefined
-      if (typeof info?.cwd === 'string' && info.cwd !== '') return info.cwd
+      const infoCwd = info?.cwd ?? info?.workingDirectory ?? info?.identity?.cwd
+      if (typeof infoCwd === 'string' && infoCwd !== '') return infoCwd
+      const messageCwd = extractCwdFromMessages(messages)
+      if (typeof messageCwd === 'string' && messageCwd !== '') return messageCwd
+      const bindingCwd = sessionBindings.get(sessionId)?.cwd
+      if (typeof bindingCwd === 'string' && bindingCwd !== '') return bindingCwd
     } catch { /* fall back to process.cwd() */ }
     return process.cwd()
   }
@@ -2626,7 +2939,7 @@ export async function apply(ctx, config) {
           if (mode !== undefined && AGY_MODES.has(mode)) args.push('--mode', mode)
         }
 
-        const cwd = resolveSessionCwd(sessionId)
+        const cwd = resolveSessionCwd(sessionId, options.messages)
         if (!isAux && sessionId !== undefined) {
           upsertSessionBinding(sessionId, {
             owner: 'agy',
@@ -2873,7 +3186,7 @@ export async function apply(ctx, config) {
         const isAux = options.purpose !== undefined && options.purpose !== 'agent-loop'
         const sessionId = typeof options.sessionId === 'string' && options.sessionId !== '' ? options.sessionId : undefined
         const key = isAux ? `dsh-agent-hub:aux:${randomUUID()}` : (sessionId ?? 'dsh-agent-hub:anonymous')
-        const cwd = resolveSessionCwd(sessionId)
+        const cwd = resolveSessionCwd(sessionId, options.messages)
         const wasInMemory = !isAux && runtime.sessions.has(key)
         const persistedAcpId = !isAux && sessionId !== undefined
           ? sessionBindings.get(sessionId)?.acpSessions?.[backendId]
@@ -2924,6 +3237,7 @@ export async function apply(ctx, config) {
         }
 
         const toolStates = new Map()
+        let lastToolError = ''
         let done = null
         let entry = null
         try {
@@ -2991,6 +3305,10 @@ export async function apply(ctx, config) {
               const lineKey = `${event.callId}:${event.name}:${event.status}`
               if (toolStates.get(event.callId) === lineKey) continue
               toolStates.set(event.callId, lineKey)
+              if (event.status === 'failed' || event.status === 'error') {
+                const detail = event.rawOutput !== '' ? clip(event.rawOutput.split('\n')[0] ?? '', 160) : ''
+                lastToolError = detail !== '' ? `${event.name || event.title || 'tool'}: ${detail}` : (event.name || event.title || 'tool')
+              }
               const line = event.status === 'failed' || event.status === 'error'
                 ? `✗ ${event.name || event.title || 'tool'}${event.rawOutput !== '' ? `: ${clip(event.rawOutput.split('\n')[0] ?? '', 160)}` : ''}\n`
                 : event.status === 'in_progress' || event.status === 'pending'
@@ -2998,7 +3316,9 @@ export async function apply(ctx, config) {
                   : `✓ ${event.name || event.title || 'tool'} [${event.status}]\n`
               yield* emitReasoning(line)
             } else if (event.type === 'usage-context') {
-              yield* emitReasoning(event.size !== undefined ? `[context ${event.used}/${event.size}]\n` : `[context ${event.used}]\n`)
+              if (!emittedAnyText) {
+                yield* emitReasoning(event.size !== undefined ? `[context ${event.used}/${event.size}]\n` : `[context ${event.used}]\n`)
+              }
             } else if (event.type === 'done') {
               done = event
             }
@@ -3031,11 +3351,18 @@ export async function apply(ctx, config) {
         }
 
         yield* closeActiveBlock()
-        // Guarantee a text block even for pure-tool turns.
+        // Guarantee a text block even for pure-tool turns, and surface diagnostic info if abnormally empty.
         if (!emittedAnyText) {
+          const stopReason = typeof done?.stopReason === 'string' ? done.stopReason : ''
+          const fallbackText = (stopReason !== '' && stopReason !== 'end_turn')
+            ? `[ACP 会话未返回正文（stopReason: ${stopReason}）]`
+            : lastToolError !== ''
+              ? `[ACP 未返回正文；工具执行失败：${lastToolError}]`
+              : ''
           const index = nextIndex++
           yield { type: 'block-start', index, blockType: 'text' }
-          yield { type: 'block-end', index, block: { type: 'text', text: '' } }
+          if (fallbackText !== '') yield { type: 'text-delta', index, text: fallbackText }
+          yield { type: 'block-end', index, block: { type: 'text', text: fallbackText } }
         }
 
         if (done?.usage !== undefined && done.usage !== null && typeof done.usage === 'object') {
@@ -3089,6 +3416,86 @@ export async function apply(ctx, config) {
 
   /** Values `/agy backend <value>` accepts: canonical backend ids + the legacy 'acp' alias. */
   const BACKEND_CMD_VALUES = new Set(['direct', 'acp', 'antigravity-acp', ...acpAgentIds])
+
+  /**
+   * Run one dispatched task through an ACP backend's shared process, keyed
+   * to the caller's DSH session (continuing that agent's conversation),
+   * and fold the turn into an inline command result: DSH keeps owning the
+   * session — the agent acts as a dispatchable tool, not a takeover.
+   */
+  const runAcpTaskCommand = async (backendId, invocation) => {
+    const input = String(invocation.rawInput ?? '').trim()
+    if (input === '') {
+      return { kind: 'error', text: `Usage: /${backendId} <task> — 把任务派发给该 agent，结果直接回到当前对话。` }
+    }
+    const ownerLabel = backendId === 'antigravity-acp' ? 'agy(acp)' : `acp(${backendId})`
+    const sessionId = invocation.agent?.id
+    const cwd = invocation.agent?.session?.cwd ?? invocation.agent?.options?.cwd ?? resolveSessionCwd(sessionId)
+    const runtime = acpRuntimes.get(backendId)
+    if (runtime === undefined) return { kind: 'error', text: `后端 ${backendId} 不可用。` }
+    try {
+      const key = typeof sessionId === 'string' && sessionId !== '' ? sessionId : `dsh-agent-hub:${backendId}-command`
+      const entry = await runtime.session(key, cwd)
+      const backendPrefs = getBackendPrefs(backendId)
+      await runtime.applyConfig(key, {
+        model: nonBlank(backendPrefs.model),
+        mode: nonBlank(backendPrefs.mode),
+      })
+      const lines = []
+      let tokenLine = ''
+      for await (const event of runtime.prompt(key, input, { signal: invocation.signal })) {
+        if (event.type === 'text') lines.push(event.text)
+        else if (event.type === 'tool' && (event.status === 'failed' || event.status === 'error')) {
+          lines.push(`✗ ${event.name}: ${clip((event.rawOutput ?? '').split('\n')[0] ?? '', 160)}`)
+        } else if (event.type === 'done' && event.usage !== undefined && event.usage !== null) {
+          tokenLine = `${Number(event.usage.totalTokens ?? event.usage.total_tokens ?? 0)} tokens`
+        }
+      }
+      const meta = [ownerLabel, `conv: ${entry.acpSessionId.slice(0, 8)}…`, ...(tokenLine !== '' ? [tokenLine] : [])]
+      return { kind: 'success', text: [...lines, '', `_${meta.join(' · ')}_`].join('\n') }
+    } catch (error) {
+      if (invocation.signal?.aborted) return { kind: 'error', text: `${ownerLabel} 已取消。` }
+      return { kind: 'error', text: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  /**
+   * `/<agentId> <task>` dispatch commands for every configured ACP agent
+   * (e.g. /copilot <task>): the prompt runs in that agent's own session
+   * while the DSH session stays native — slash commands as the standard
+   * dispatch interface for bossing external agents around.
+   */
+  const mountAgentDispatchCommands = (targetCtx, commandsService) => {
+    if (commandsService === undefined || typeof commandsService.register !== 'function') return
+    const registered = new Map()
+    const apply = () => {
+      const wanted = new Set(acpAgents.map(agent => agent.id))
+      for (const [name, disposer] of registered) {
+        if (wanted.has(name)) continue
+        try { disposer() } catch { /* already gone */ }
+        registered.delete(name)
+      }
+      for (const agent of acpAgents) {
+        if (registered.has(agent.id)) continue
+        try {
+          const disposer = commandsService.register({
+            definitionId: `dsh-acp-agy-agents-hub:dispatch:${agent.id}`,
+            name: agent.id,
+            description: `Dispatch a task to ${agent.label ?? agent.id} (ACP) and get the result here — DSH keeps the session`,
+            async handler(invocation) { return runAcpTaskCommand(agent.id, invocation) },
+          })
+          registered.set(agent.id, typeof disposer === 'function' ? disposer : () => {})
+        } catch { /* name already taken by another command: skip */ }
+      }
+    }
+    apply()
+    targetCtx.effect(() => {
+      for (const [, disposer] of registered) {
+        try { disposer() } catch { /* already gone */ }
+      }
+      registered.clear()
+    }, 'dsh-agent-hub: agent dispatch commands')
+  }
 
   const mountAgyCommand = (targetCtx, commandsService) => {
     if (commandsService === undefined || typeof commandsService.register !== 'function') return
@@ -3378,6 +3785,7 @@ export async function apply(ctx, config) {
   if (typeof ctx.inject === 'function') {
     ctx.inject(['commands'], child => {
       mountAgyCommand(child, child.commands)
+      mountAgentDispatchCommands(child, child.commands)
       mountAgentCommandBinding(child, child.commands)
     })
   } else if (typeof ctx.get === 'function') {

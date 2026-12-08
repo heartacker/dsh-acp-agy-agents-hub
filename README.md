@@ -14,7 +14,7 @@ DSH 原生模型很强，但你本机可能已经装好了更强的 Agent 引擎
 
 - 🎛️ **一个会话同一时间只被一个引擎接管**，点一下大胶囊即切换（DSH 原生 / AGY / Copilot / 任意配置的 ACP Agent）
 - 🔀 **切换不丢上下文**：切走再切回，中间的对话自动接力；首次接手自动注入近期历史摘要
-- 🧠 **外部会话可恢复**：从 DSH 里直接续聊 agy 命令行的历史会话（等价 `agy -c`），按工作区过滤
+- 🧠 **外部会话可恢复**：从 DSH 里直接续聊 agy 命令行的历史会话（等价 `agy -c`），按工作区过滤；绑定即打勾确认，并可回放该会话的完整历史（用户消息 / 思考链 / 工具调用 / 回复）
 - ⚡ **流式体验完整透传**：正文、思考链（thought）、plan、工具进度、上下文用量全部实时流式
 - 🛡️ **权限映射到 DSH 审批卡**：外部 Agent 的每个工具调用都走 DSH 原生审批链（或一键全放行）
 - 🗣️ **外部 Agent 的斜杠命令直接绑定为 DSH 原生命令**：自动补全、带描述、免前缀直达
@@ -47,7 +47,7 @@ composer 左侧的分段式胶囊，**亮谁就是谁在接管**（严格跟随�
 - 点**已激活**的小胶囊展开详情面板：
   - 模型列表（点击即切，右侧原生模型选择器同步隔离为当前接管者的模型）
   - 执行模式 chips（agy: default/accept-edits/auto/plan；copilot: Agent/Plan/Autopilot）
-  - AGY 专属：**协议切换**（ACP 推荐 / 直连 CLI）、**agy 历史会话恢复列表**（带"本工作区"徽标 + `⟳ 恢复最近 (agy -c)`）
+  - AGY 专属：**协议切换**（ACP 推荐 / 直连 CLI）、**agy 历史会话恢复列表**（带"本工作区"徽标 + `⟳ 恢复最近 (agy -c)`；点击即绑定并立即打勾 ✓ 已绑定，每行右侧「史」按钮可查看历史回放，恢复成功后自动弹出完整对话记录）
   - **斜杠命令区**（该 Agent 推送的命令，已绑定为原生命令，点击复制）
   - **重置上下文**按钮（等价 `/agy reset`）
 - **右侧模型选择器自动隔离**：DSH 接管只看原生模型，AGY 接管只看 AGY 模型，绝不串台
@@ -135,7 +135,9 @@ dsh plugin add dsh-acp-agy-agents-hub
 
 | 命令 | 作用 |
 | --- | --- |
-| `/agy <prompt>` | 直接把指令发给本机 agy（自动续聊当前会话） |
+| `/agy <prompt>` | 直接把指令发给本机 agy（自动续聊当前会话；DSH 保持会话所有权，结果回帖） |
+| 会话历史过滤 | AGY 面板默认"只看外部会话"——DSH 自己派发/接管/绑定产生的 agy 会话被滤掉（可勾选显示，带 DSH 徽标） |
+| `/<acpAgentId> <task>` | 派发任务到任意配置的 ACP agent（如 `/copilot <task>`），结果回帖，不接管会话 |
 | `/agy models` | 列出 agy 可用模型 |
 | `/agy usage` | 查看 Antigravity 账号配额 |
 | `/agy status` | 当前会话的绑定与配置 |
@@ -181,6 +183,10 @@ dsh plugin add dsh-acp-agy-agents-hub
 - `session/request_permission`：扁平 options 数组（与规范的嵌套形状不同），回答原样回显选项对象
 - Windows npm 垫片：.cmd/.bat 自动经 `cmd.exe /d /s /c` 启动
 - 空闲 10 分钟自动回收连接；同会话 prompt 串行化；崩溃自动重启
+
+## 斜杠命令作为标准接口
+
+想把外部 agent 当"被使唤的工具"而不是接管者？详见 [docs/slash-command-interface.md](docs/slash-command-interface.md)——以 `/agy <task>`、`/<agentId> <task>` 派发任务、结果回到当前对话、DSH 保持会话所有权的完整规范，以及向 DSH 上游提案斜杠命令接口标准化的建议。
 
 ## 测试
 

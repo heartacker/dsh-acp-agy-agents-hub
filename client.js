@@ -115,6 +115,16 @@
     }
 
     const lastNativeGlobal = { current: null }
+    // 右侧模型选择器对各接管引擎的最近选择（provider → model）：切换接管者时
+    // 原样还原，而不是套用保存的默认或第一个模型——模型选择统一归右侧选择器。
+    const lastHubSelections = new Map()
+
+    function backendOfProvider(providerId) {
+      if (providerId === 'antigravity') return 'direct'
+      if (providerId === 'antigravity-acp') return 'antigravity-acp'
+      if (typeof providerId === 'string' && providerId.startsWith('acp-') && providerId.length > 4) return providerId.slice(4)
+      return ''
+    }
 
     /* ------------------------------------------------------------------ */
     /* Agent 接管器大胶囊（conversation.input.left）                        */
@@ -166,10 +176,15 @@
 
       const spec = resolveTransportSpec(agent, transport, data?.prefs)
       if (!spec) return null
+      // 优先还原右侧选择器在该引擎上的最近选择（模型统一在右边选），
+      // 其次才是面板保存的默认，最后才落到第一个模型。
+      const remembered = lastHubSelections.get(spec.provider) ?? ''
       const savedModel = data?.prefs?.byBackend?.[spec.id]?.model ?? ''
       const models = Array.isArray(spec.models) ? spec.models : []
-      if (savedModel !== '' && (models.length === 0 || models.some(m => m.id === savedModel))) {
-        return { provider: spec.provider, model: savedModel, backendId: spec.id }
+      for (const candidate of [remembered, savedModel]) {
+        if (candidate !== '' && (models.length === 0 || models.some(m => m.id === candidate))) {
+          return { provider: spec.provider, model: candidate, backendId: spec.id }
+        }
       }
       if (models.length > 0) {
         return { provider: spec.provider, model: models[0].id, backendId: spec.id }
@@ -182,6 +197,40 @@
       return { provider: spec.provider, model: '', backendId: spec.id }
     }
 
+    /* 胶囊分段的品牌 logo（内联 SVG，14px）：DSH 鲸 / AGY 轨道 / Copilot 头盔；
+       未知 ACP agent 退化为首字母圆徽。文字标签保留在 title / aria-label 里。 */
+    const SEGMENT_LOGOS = {
+      dsh: '<svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg"><path fill="#4D6BFE" d="M4.6 11.9C3 11.2 2 9.8 2 8.2 2 5.3 4.9 3 8.5 3c3.1 0 5.7 1.8 6.2 4.2.1.3.1.6 0 .9C14.3 10.7 11.9 12.6 9 12.9c-1.6.2-3.2-.2-4.4-1z"/><path fill="#4D6BFE" d="M4.9 11.7l-3 2.2c-.3.2-.7 0-.6-.4l.8-3.1z"/><circle cx="11.3" cy="7.6" r="1" fill="#fff"/></svg>',
+      agy: '<svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="ahubAgyGrad" x1="1" y1="1" x2="15" y2="15" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#4C8DFF"/><stop offset="1" stop-color="#A66CFF"/></linearGradient></defs><circle cx="8" cy="8" r="2.5" fill="url(#ahubAgyGrad)"/><ellipse cx="8" cy="8" rx="6.3" ry="2.7" fill="none" stroke="url(#ahubAgyGrad)" stroke-width="1.2" transform="rotate(-24 8 8)"/><circle cx="13.6" cy="5.5" r="1.2" fill="#A66CFF"/></svg>',
+      copilot: '<svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg"><path fill="#8B949E" d="M8 1.8c-3.2 0-5.8 2.3-5.8 5.2v2.4c0 .9.7 1.6 1.6 1.6h8.4c.9 0 1.6-.7 1.6-1.6V7c0-2.9-2.6-5.2-5.8-5.2z"/><rect x="3.6" y="6.2" width="8.8" height="2.6" rx="1.3" fill="#24292F"/><path fill="#8B949E" d="M5.2 11.6h5.6v1.2c0 .5-.4.9-.9.9H6.1c-.5 0-.9-.4-.9-.9z"/></svg>',
+    }
+
+    function renderSegmentLogo(agent) {
+      const svg = SEGMENT_LOGOS[agent?.id]
+      if (svg !== undefined) {
+        return h('span', { className: 'ahub-seg-logo', 'aria-hidden': 'true', dangerouslySetInnerHTML: { __html: svg } })
+      }
+      const letter = String(agent?.label ?? agent?.id ?? '?').trim().slice(0, 1).toUpperCase() || '?'
+      return h('span', { className: 'ahub-seg-letter', 'aria-hidden': 'true' }, letter)
+    }
+
+    /* 官方图标（宿主 /agent-hub/icon 动态获取并缓存）；加载失败回退内置 SVG/首字母。 */
+    function SegmentLogo(props) {
+      const [failed, setFailed] = useState(false)
+      const agent = props?.agent
+      const id = typeof agent?.id === 'string' ? agent.id : ''
+      if (!failed && (id === 'dsh' || id === 'agy' || id === 'copilot')) {
+        return h('img', {
+          className: 'ahub-seg-img',
+          src: '/agent-hub/icon?id=' + encodeURIComponent(id),
+          alt: '',
+          'aria-hidden': 'true',
+          onError: () => setFailed(true),
+        })
+      }
+      return renderSegmentLogo(agent)
+    }
+
     function AgentHubPicker(props) {
       const [popover, setPopover] = useState(null) // null | { kind: 'active' } | { kind: 'running', targetAgent, transport? } | { kind: 'offline', targetAgent }
       const [data, setData] = useState(null)
@@ -191,21 +240,41 @@
       const [dirSnap, setDirSnap] = useState(null)
       const [isRunning, setIsRunning] = useState(false)
       const [agySessions, setAgySessions] = useState(null)
+      const [externalOnlyAgySessions, setExternalOnlyAgySessions] = useState(true)
       const [agyCommands, setAgyCommands] = useState([])
+      const [history, setHistory] = useState(null) // { convId, title, cwd, loading, error, turns }
       const groupRef = useRef(null)
       const menuRef = useRef(null)
       const lastReportedNativeRef = useRef('')
+      const historyOpenRef = useRef(false)
+      historyOpenRef.current = history !== null
 
       const sessionId = typeof props?.sessionId === 'string'
         ? props.sessionId
         : (typeof props?.session?.id === 'string' ? props.session.id : '')
 
+      const stalePollTimerRef = useRef(null)
+      const stalePollCountRef = useRef(0)
       const load = async (sid = sessionId) => {
         try {
           const qs = sid !== '' ? `?sessionId=${encodeURIComponent(sid)}` : ''
           const next = await getJson(`/agent-hub/agents${qs}`)
           setData(next)
           setError('')
+          if (stalePollTimerRef.current !== null) {
+            clearTimeout(stalePollTimerRef.current)
+            stalePollTimerRef.current = null
+          }
+          // 目录还在后台刷新时自动轮询补全（约 3 秒一次，上限 20 次）。
+          if (next?.stale === true && sid === sessionId && stalePollCountRef.current < 20) {
+            stalePollCountRef.current += 1
+            stalePollTimerRef.current = setTimeout(() => {
+              stalePollTimerRef.current = null
+              load(sid)
+            }, 3000)
+          } else if (next?.stale !== true) {
+            stalePollCountRef.current = 0
+          }
           return next
         } catch (e) {
           setError(e instanceof Error ? e.message : String(e))
@@ -217,8 +286,40 @@
         setPopover(null)
         setError('')
         setNotice('')
+        if (stalePollTimerRef.current !== null) {
+          clearTimeout(stalePollTimerRef.current)
+          stalePollTimerRef.current = null
+        }
+        stalePollCountRef.current = 0
         load(sessionId)
+        return () => {
+          if (stalePollTimerRef.current !== null) {
+            clearTimeout(stalePollTimerRef.current)
+            stalePollTimerRef.current = null
+          }
+        }
       }, [sessionId])
+
+      // 隐藏式交互：中键点击胶囊 → 绕过所有缓存强制重探各后端目录。
+      const forceRefreshCatalogs = async () => {
+        if (busy) return
+        setBusy(true)
+        setError('')
+        try {
+          const qs = sessionId !== '' ? `?sessionId=${encodeURIComponent(sessionId)}` : ''
+          const next = await getJson(`/agent-hub/agents${qs}&refresh=1`)
+          setData(next)
+          if (stalePollTimerRef.current !== null) {
+            clearTimeout(stalePollTimerRef.current)
+            stalePollTimerRef.current = null
+          }
+          stalePollCountRef.current = 0
+        } catch (e) {
+          setError(e instanceof Error ? e.message : String(e))
+        } finally {
+          setBusy(false)
+        }
+      }
 
 
       useEffect(() => {
@@ -277,16 +378,29 @@
 
       useEffect(() => {
         if (currentModel && typeof currentModel.provider === 'string' && typeof currentModel.model === 'string'
-          && currentModel.provider !== '' && currentModel.model !== '' && !isHubProvider(currentModel.provider)) {
-          lastNativeGlobal.current = { provider: currentModel.provider, model: currentModel.model }
+          && currentModel.provider !== '' && currentModel.model !== '') {
           const key = `${sessionId}:${currentModel.provider}:${currentModel.model}`
-          if (sessionId !== '' && lastReportedNativeRef.current !== key) {
-            lastReportedNativeRef.current = key
-            postJson('/agent-hub/binding', {
-              sessionId,
-              owner: 'dsh',
-              lastNative: lastNativeGlobal.current,
-            }).catch(() => {})
+          if (isHubProvider(currentModel.provider)) {
+            // 右侧选择器在接管引擎上选了模型：记住并上报宿主持久化，
+            // 切换走再切回时原样还原这一个（模型统一在右边选）。
+            lastHubSelections.set(currentModel.provider, currentModel.model)
+            if (sessionId !== '' && lastReportedNativeRef.current !== key) {
+              lastReportedNativeRef.current = key
+              postJson('/agent-hub/prefs', {
+                backend: backendOfProvider(currentModel.provider),
+                model: currentModel.model,
+              }).catch(() => {})
+            }
+          } else {
+            lastNativeGlobal.current = { provider: currentModel.provider, model: currentModel.model }
+            if (sessionId !== '' && lastReportedNativeRef.current !== key) {
+              lastReportedNativeRef.current = key
+              postJson('/agent-hub/binding', {
+                sessionId,
+                owner: 'dsh',
+                lastNative: lastNativeGlobal.current,
+              }).catch(() => {})
+            }
           }
         }
       }, [sessionId, currentModel?.provider, currentModel?.model])
@@ -294,12 +408,13 @@
       useEffect(() => {
         if (popover === null) return undefined
         const onDown = event => {
+          if (historyOpenRef.current) return
           if (menuRef.current !== null && !menuRef.current.contains(event.target)
             && groupRef.current !== null && !groupRef.current.contains(event.target)) {
             setPopover(null)
           }
         }
-        const onKey = event => { if (event.key === 'Escape') setPopover(null) }
+        const onKey = event => { if (event.key === 'Escape' && !historyOpenRef.current) setPopover(null) }
         document.addEventListener('mousedown', onDown)
         document.addEventListener('keydown', onKey)
         return () => {
@@ -332,6 +447,40 @@
       // commands (both fetched lazily only while the AGY popover is open).
       const agyPopoverOpen = popover?.kind === 'active' && activeAgent?.kind === 'agy'
       const activeCmdBackend = activeAgent?.kind === 'agy' ? 'antigravity-acp' : (activeAgent?.kind === 'acp' ? activeAgent.id : '')
+      const loadAgySessions = async (sid = sessionId, force = false) => {
+        if (sid === '') return null
+        try {
+          const info = await getJson(`/agent-hub/agy-sessions?sessionId=${encodeURIComponent(sid)}&all=1${force ? '&refresh=1' : ''}`)
+          setAgySessions(info)
+          return info
+        } catch {
+          setAgySessions({ error: '会话列表加载失败' })
+          return null
+        }
+      }
+      // 查看历史：拉取该 agy 会话的重放记录并弹窗展示（恢复成功后也会自动打开）。
+      const openHistory = async row => {
+        if (row == null || typeof row.id !== 'string' || row.id === '') return
+        setHistory({ convId: row.id, title: typeof row.title === 'string' ? row.title : '', cwd: typeof row.cwd === 'string' ? row.cwd : '', loading: true, error: '', turns: [] })
+        try {
+          const qs = '?convId=' + encodeURIComponent(row.id) + (row.cwd ? '&cwd=' + encodeURIComponent(row.cwd) : '')
+          const response = await fetch('/agent-hub/history' + qs, { cache: 'no-store' })
+          const info = await response.json().catch(() => ({}))
+          if (!response.ok) throw new Error(info?.error ?? ('HTTP ' + String(response.status)))
+          setHistory(prev => (prev === null || prev.convId !== row.id) ? prev : {
+            ...prev,
+            loading: false,
+            error: typeof info?.error === 'string' ? info.error : '',
+            turns: Array.isArray(info?.turns) ? info.turns : [],
+          })
+        } catch (e) {
+          setHistory(prev => (prev === null || prev.convId !== row.id) ? prev : {
+            ...prev,
+            loading: false,
+            error: e instanceof Error ? e.message : String(e),
+          })
+        }
+      }
       useEffect(() => {
         if (popover?.kind !== 'active' || sessionId === '' || activeCmdBackend === '') return undefined
         const wantAgySessions = activeAgent?.kind === 'agy'
@@ -341,7 +490,7 @@
             const qs = `?sessionId=${encodeURIComponent(sessionId)}`
             const [sessionsInfo, commandsInfo] = await Promise.all([
               wantAgySessions
-                ? getJson(`/agent-hub/agy-sessions${qs}`)
+                ? getJson(`/agent-hub/agy-sessions${qs}&all=1`)
                 : Promise.resolve(null),
               getJson(`/agent-hub/commands${qs}&backend=${encodeURIComponent(activeCmdBackend)}`).catch(() => ({ commands: [] })),
             ])
@@ -355,6 +504,12 @@
         fetchExtras()
         return () => { cancelled = true }
       }, [agyPopoverOpen, sessionId, activeCmdBackend])
+      useEffect(() => {
+        if (history === null) return undefined
+        const onKey = event => { if (event.key === 'Escape') setHistory(null) }
+        document.addEventListener('keydown', onKey)
+        return () => document.removeEventListener('keydown', onKey)
+      }, [history === null])
 
       const applyHostResult = result => {
         if (result?.prefs !== undefined || result?.binding !== undefined) {
@@ -470,12 +625,20 @@
             if (!stillRunning) break
             await new Promise(resolve => setTimeout(resolve, 100))
           }
+          // 运行中强行切换同理：协议切换沿用当前 AGY 模型，不另选模型。
+          const carryModel = transport !== undefined && currentModel
+            && (currentModel.provider === 'antigravity' || currentModel.provider === 'antigravity-acp')
+            ? currentModel.model : undefined
+          const switchOpts = {
+            ...(transport !== undefined ? { transport } : {}),
+            ...(carryModel ? { modelOverride: carryModel } : {}),
+          }
           try {
-            await selectOnSession(sessionId, targetAgent, transport !== undefined ? { transport } : {})
+            await selectOnSession(sessionId, targetAgent, switchOpts)
           } catch (firstErr) {
             if (firstErr instanceof Error && /writer-held|in use/i.test(firstErr.message)) {
               await new Promise(resolve => setTimeout(resolve, 250))
-              await selectOnSession(sessionId, targetAgent, transport !== undefined ? { transport } : {})
+              await selectOnSession(sessionId, targetAgent, switchOpts)
             } else {
               throw firstErr
             }
@@ -516,7 +679,13 @@
         }
         setBusy(true)
         try {
-          await selectOnSession(sessionId, agyAgent, { transport: nextTransport })
+          // 协议切换不改模型：沿用当前 AGY 模型 id（两协议模型 id 相同）。
+          const carryModel = currentModel && (currentModel.provider === 'antigravity' || currentModel.provider === 'antigravity-acp')
+            ? currentModel.model : undefined
+          await selectOnSession(sessionId, agyAgent, {
+            transport: nextTransport,
+            ...(carryModel ? { modelOverride: carryModel } : {}),
+          })
           setNotice(`当前窗口已切换为 AGY ${nextTransport === 'acp' ? 'ACP' : '直连'}`)
         } catch (e) {
           setError(e instanceof Error ? e.message : String(e))
@@ -736,40 +905,75 @@
                           convId: first.id,
                         })
                         setNotice(`已绑定 agy 会话 ${first.id.slice(0, 8)}…，下一轮恢复其上下文`)
+                        loadAgySessions(sessionId, true)
+                        openHistory(first)
                       } catch (e) { setError(e instanceof Error ? e.message : String(e)) } finally { setBusy(false) }
                     },
                   }, '⟳ 恢复最近 (agy -c)'),
                 ),
+                h('div', { className: 'ahub-session-filter' },
+                  h('label', { className: 'ahub-session-filter-label' },
+                    h('input', {
+                      type: 'checkbox',
+                      checked: externalOnlyAgySessions,
+                      onChange: e => setExternalOnlyAgySessions(Boolean(e?.target?.checked)),
+                    }),
+                    ` 只看外部会话（滤掉 DSH 自己派发/接管的 ${agySessions?.ownedCount ?? 0} 条）`,
+                  ),
+                  h('button', {
+                    type: 'button',
+                    className: 'ahub-session-refresh',
+                    disabled: busy,
+                    title: '强制刷新会话列表（绕过缓存）',
+                    onClick: () => { loadAgySessions(sessionId, true) },
+                  }, '⟳'),
+                ),
                 h('div', { className: 'ahub-session-list' },
-                  (agySessions?.sessions ?? []).slice(0, 8).map(row => {
+                  (agySessions?.sessions ?? [])
+                    .filter(row => !externalOnlyAgySessions || !row.owned)
+                    .slice(0, 8).map(row => {
                     const currentId = activeAgyTransport === 'direct'
                       ? agySessions?.current?.direct
                       : agySessions?.current?.acp
                     const isCurrent = typeof currentId === 'string' && currentId === row.id
-                    return h('button', {
+                    return h('div', {
                       key: row.id,
-                      type: 'button',
                       className: 'ahub-session' + (isCurrent ? ' ahub-session-on' : ''),
-                      disabled: busy,
-                      title: `${row.id}${row.cwd !== '' ? `\n${row.cwd}` : ''}`,
-                      onClick: async () => {
-                        setBusy(true); setError('')
-                        try {
-                          await postJson('/agent-hub/resume', {
-                            sessionId,
-                            backend: activeAgyTransport === 'direct' ? 'direct' : 'antigravity-acp',
-                            convId: row.id,
-                          })
-                          setNotice(`已绑定 agy 会话 ${row.id.slice(0, 8)}…，下一轮恢复其上下文`)
-                        } catch (e) { setError(e instanceof Error ? e.message : String(e)) } finally { setBusy(false) }
-                      },
                     },
-                      h('span', { className: 'ahub-session-title' },
-                        (row.title !== '' ? row.title : '(untitled)'),
-                        isCurrent ? h('span', { className: 'ahub-model-check' }, ' ✓当前') : null),
-                      h('span', { className: 'ahub-session-meta' },
-                        row.cwdMatch ? h('span', { className: 'ahub-session-badge' }, '本工作区') : null,
-                        h('span', null, String(row.updatedAt ?? '').replace('T', ' ').slice(0, 16))))
+                      h('button', {
+                        type: 'button',
+                        className: 'ahub-session-main',
+                        disabled: busy,
+                        title: `${row.id}${row.cwd !== '' ? `\n${row.cwd}` : ''}${row.owned ? `\nDSH ${row.origin === 'tool' ? '工具' : row.origin === 'acp' || row.origin === 'resume' ? '会话' : '绑定'}产生的会话` : '\n外部会话（终端直接使用 agy）'}\n点击绑定此会话（下一轮恢复其上下文）`,
+                        onClick: async () => {
+                          setBusy(true); setError('')
+                          try {
+                            await postJson('/agent-hub/resume', {
+                              sessionId,
+                              backend: activeAgyTransport === 'direct' ? 'direct' : 'antigravity-acp',
+                              convId: row.id,
+                            })
+                            setNotice(`已绑定 agy 会话 ${row.id.slice(0, 8)}…，下一轮恢复其上下文`)
+                            loadAgySessions(sessionId, true)
+                            openHistory(row)
+                          } catch (e) { setError(e instanceof Error ? e.message : String(e)) } finally { setBusy(false) }
+                        },
+                      },
+                        h('span', { className: 'ahub-session-title' },
+                          (row.title !== '' ? row.title : '(untitled)'),
+                          isCurrent ? h('span', { className: 'ahub-session-check' }, ' ✓ 已绑定') : null),
+                        h('span', { className: 'ahub-session-meta' },
+                          row.owned ? h('span', { className: 'ahub-session-badge ahub-session-badge-dsh' },
+                            `DSH·${row.origin === 'tool' ? '工具' : row.origin === 'acp' ? 'ACP' : row.origin === 'resume' ? '恢复' : '绑定'}`) : null,
+                          row.cwdMatch ? h('span', { className: 'ahub-session-badge' }, '本工作区') : null,
+                          h('span', null, String(row.updatedAt ?? '').replace('T', ' ').slice(0, 16)))),
+                      h('button', {
+                        type: 'button',
+                        className: 'ahub-session-hist',
+                        disabled: busy,
+                        title: '查看历史对话（不绑定，仅回放）',
+                        onClick: () => { openHistory(row) },
+                      }, '史'))
                   }),
                 ),
               )
@@ -806,12 +1010,56 @@
         )
       }
 
+      const renderHistoryTurn = (turn, index) => {
+        if (turn?.role === 'thought') {
+          return h('details', { key: index, className: 'ahub-hist ahub-hist-thought' },
+            h('summary', null, '💭 思考过程'),
+            h('div', { className: 'ahub-hist-text' }, turn.text ?? ''))
+        }
+        if (turn?.role === 'tool') {
+          return h('div', { key: index, className: 'ahub-hist ahub-hist-tool' },
+            h('span', { className: 'ahub-hist-tool-name' }, '🛠 ' + (turn.name || turn.title || 'tool')),
+            turn.status !== '' ? h('span', { className: 'ahub-hist-tool-status' }, turn.status) : null,
+            turn.title !== '' && turn.title !== turn.name
+              ? h('span', { className: 'ahub-hist-tool-title' }, turn.title)
+              : null)
+        }
+        return h('div', { key: index, className: 'ahub-hist ' + (turn?.role === 'user' ? 'ahub-hist-user' : 'ahub-hist-agent') },
+          h('div', { className: 'ahub-hist-role' }, turn?.role === 'user' ? '用户' : 'AGY'),
+          h('div', { className: 'ahub-hist-text' }, turn?.text ?? ''))
+      }
+
+      const renderHistoryModal = () => h('div', {
+        className: 'ahub-modal-backdrop',
+        onMouseDown: event => { if (event.target === event.currentTarget) setHistory(null) },
+      },
+        h('div', { className: 'ahub-modal', role: 'dialog', 'aria-label': 'agy 会话历史' },
+          h('div', { className: 'ahub-modal-head' },
+            h('span', { className: 'ahub-modal-title' }, history?.title != null && history.title !== '' ? history.title : '(untitled)'),
+            h('span', { className: 'ahub-modal-sub' }, String(history?.convId ?? '').slice(0, 8) + '…'),
+            h('button', { type: 'button', className: 'ahub-modal-close', onClick: () => setHistory(null) }, '✕ 关闭')),
+          h('div', { className: 'ahub-modal-body' },
+            history?.loading === true
+              ? h('div', { className: 'ahub-hist-empty' }, '正在加载历史对话…')
+              : history?.error
+                ? h('div', { className: 'ahub-hist-empty ahub-hist-error' }, history.error)
+                : (history?.turns ?? []).length === 0
+                  ? h('div', { className: 'ahub-hist-empty' }, '（该会话没有可回放的历史记录）')
+                  : (history?.turns ?? []).map(renderHistoryTurn))))
+
       return h(React.Fragment, null,
         h('div', {
           ref: groupRef,
           className: activeOwner !== 'dsh' ? 'ahub-group ahub-group-takeover' : 'ahub-group',
           role: 'group',
           'aria-label': '当前窗口接管者',
+          title: '当前窗口接管者（左键切换 / 中键强制刷新目录）',
+          onMouseDown: e => { if (e?.button === 1) e.preventDefault() },
+          onAuxClick: e => {
+            if (e?.button !== 1) return
+            e.preventDefault()
+            forceRefreshCatalogs()
+          },
         },
           agents.map(agent => {
             const isActive = agent.id === activeOwner
@@ -836,18 +1084,19 @@
               disabled: busy,
               title,
               'aria-pressed': isActive ? 'true' : 'false',
+              'aria-label': agent.label,
               onClick: () => handlePillClick(agent),
             },
               isActive
                 ? h('span', { className: 'ahub-dot' + (isRunning ? ' ahub-dot-running' : ''), 'aria-hidden': 'true' })
                 : null,
-              h('span', { className: 'ahub-seg-label' }, agent.label),
+              h(SegmentLogo, { agent }),
               isOffline ? h('span', { className: 'ahub-seg-warn', 'aria-hidden': 'true' }, '!') : null,
-              isActive ? h('span', { className: 'ahub-seg-caret', 'aria-hidden': 'true' }, '▾') : null,
             )
           }),
         ),
         popover !== null ? portalOrInline(renderPopover()) : null,
+        history !== null ? portalOrInline(renderHistoryModal()) : null,
       )
     }
 
@@ -932,31 +1181,42 @@
 
     /* 全部走 DSH 注册主题 token（--dsw-alias-*），明暗自动跟随。 */
     const CSS = [
-      /* ---- 大胶囊 + 独立小胶囊 ---- */
-      '.ahub-group { display: inline-flex; align-items: center; gap: 2px; height: 26px; padding: 2px;',
-      '  border: 1.5px solid var(--dsw-alias-border-l3, var(--dsw-alias-border-l2, rgba(128,128,128,0.4))); border-radius: 13px;',
+      /* ---- 大胶囊 + 图标分段（segmented control） ---- */
+      '.ahub-group { display: inline-flex; align-items: center; gap: 3px; height: 30px; padding: 2px;',
+      '  border: 1.5px solid var(--dsw-alias-border-l3, var(--dsw-alias-border-l2, rgba(128,128,128,0.4))); border-radius: 15px;',
       '  background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,0.12)); }',
       '.ahub-group:hover { border-color: var(--dsw-alias-border-l4, var(--dsw-alias-border-l3)); }',
       /* 被外部 Agent 接管时，大胶囊边框染上主题色，一眼可辨当前窗口被谁接管 */
       '.ahub-group-takeover, .ahub-group-takeover:hover {',
       '  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 65%, var(--dsw-alias-border-l3, rgba(128,128,128,0.4))); }',
-      '.ahub-seg { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 8px;',
-      '  border: none; border-radius: 10px; background: transparent;',
-      '  color: var(--dsw-alias-label-secondary); font-size: 11px; line-height: 1;',
-      '  cursor: pointer; user-select: none; white-space: nowrap; font-family: inherit; }',
-      '.ahub-seg:hover:not(:disabled) { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }',
-      '.ahub-seg-active { background: var(--dsw-alias-bg-overlay, var(--dsw-alias-bg-base));',
-      '  color: var(--dsw-alias-label-primary); font-weight: 600;',
-      '  box-shadow: 0 1px 2px rgba(0,0,0,0.12); }',
-      '.ahub-seg-active:hover:not(:disabled) { background: var(--dsw-alias-bg-overlay, var(--dsw-alias-bg-base)); }',
+      '.ahub-seg { position: relative; display: inline-flex; align-items: center; justify-content: center;',
+      '  width: 40px; height: 24px; padding: 0; border: none; border-radius: 9px; background: transparent;',
+      '  color: var(--dsw-alias-label-secondary); cursor: pointer; user-select: none; font-family: inherit;',
+      '  transition: background .15s ease, box-shadow .15s ease; }',
+      '.ahub-seg:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }',
+      '.ahub-seg:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }',
+      '.ahub-seg-active { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 14%, transparent);',
+      '  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--dsw-alias-brand-primary) 32%, transparent); }',
+      '.ahub-seg-active:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 20%, transparent); }',
+      '.ahub-seg-active::after { content: ""; position: absolute; bottom: 1px; left: 50%; transform: translateX(-50%);',
+      '  width: 12px; height: 2px; border-radius: 1px; background: var(--dsw-alias-brand-primary); }',
       '.ahub-seg-busy { opacity: 0.65; }',
-      '.ahub-seg-offline .ahub-seg-label { opacity: 0.65; }',
-      '.ahub-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--dsw-alias-brand-primary); }',
+      '.ahub-seg-offline .ahub-seg-img, .ahub-seg-offline .ahub-seg-logo, .ahub-seg-offline .ahub-seg-letter { opacity: 0.45; filter: grayscale(0.8); }',
+      '.ahub-dot { position: absolute; top: -3px; right: -3px; width: 9px; height: 9px; border-radius: 50%;',
+      '  background: var(--dsw-alias-brand-primary); box-sizing: border-box;',
+      '  border: 1.5px solid var(--dsw-alias-bg-overlay, var(--dsw-alias-bg-base)); }',
       '.ahub-dot-running { animation: ahubPulse 1.1s ease-in-out infinite; }',
       '@keyframes ahubPulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.35; transform: scale(0.8); } }',
-      '.ahub-seg-offline .ahub-dot { background: var(--dsw-alias-state-error-primary); }',
-      '.ahub-seg-warn { color: var(--dsw-alias-state-error-primary); font-weight: 700; font-size: 10px; }',
-      '.ahub-seg-caret { font-size: 9px; opacity: 0.7; }',
+      '.ahub-seg-warn { position: absolute; top: -3px; right: -3px; width: 12px; height: 12px; border-radius: 50%;',
+      '  background: var(--dsw-alias-state-error-primary); color: #fff; font-size: 8px; font-weight: 800;',
+      '  line-height: 12px; text-align: center; box-sizing: border-box;',
+      '  border: 1.5px solid var(--dsw-alias-bg-overlay, var(--dsw-alias-bg-base)); }',
+      '.ahub-seg-logo { width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; flex: none; }',
+      '.ahub-seg-logo svg { width: 18px; height: 18px; display: block; }',
+      '.ahub-seg-img { width: 18px; height: 18px; display: block; flex: none; object-fit: contain; border-radius: 4px; }',
+      '.ahub-seg-letter { width: 18px; height: 18px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;',
+      '  flex: none; font-size: 11px; font-weight: 700; line-height: 1; color: var(--dsw-alias-brand-primary);',
+      '  background: var(--dsw-alias-interactive-bg-hover); }',
       /* ---- 弹层（popover 用 bg-overlay） ---- */
       '.ahub-menu { width: 324px; max-height: 56vh; overflow: auto; padding: 8px;',
       '  background: var(--dsw-alias-bg-overlay, var(--dsw-alias-bg-base)); color: var(--dsw-alias-label-primary);',
@@ -1006,11 +1266,23 @@
       '.ahub-sessions { padding: 6px 4px 2px; border-top: 1px solid var(--dsw-alias-border-l1); }',
       '.ahub-sessions-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }',
       '.ahub-session-list { display: flex; flex-direction: column; gap: 1px; max-height: 180px; overflow: auto; margin-top: 3px; }',
-      '.ahub-session { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 4px 8px;',
+      '.ahub-session-filter { display: flex; align-items: center; gap: 6px; margin: 4px 0 2px; }',
+      '.ahub-session-refresh { border: none; background: transparent; cursor: pointer; padding: 1px 4px;',
+      '  border-radius: 4px; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1; }',
+      '.ahub-session-refresh:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }',
+      '.ahub-session-filter-label { display: inline-flex; align-items: center; gap: 4px; font-size: 11px;',
+      '  color: var(--dsw-alias-label-secondary); cursor: pointer; user-select: none; }',
+      '.ahub-session-badge-dsh { opacity: 0.9; }',
+      '.ahub-session { display: flex; align-items: stretch; gap: 2px; border-radius: 6px; }',
+      '.ahub-session-main { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 4px 8px;',
       '  border: none; border-radius: 6px; background: transparent; color: var(--dsw-alias-label-primary);',
       '  font-size: 11px; text-align: left; cursor: pointer; font-family: inherit; }',
-      '.ahub-session:hover { background: var(--dsw-alias-interactive-bg-hover); }',
-      '.ahub-session-on { background: var(--dsw-alias-interactive-bg-hover); }',
+      '.ahub-session-main:hover { background: var(--dsw-alias-interactive-bg-hover); }',
+      '.ahub-session-on .ahub-session-main { background: var(--dsw-alias-interactive-bg-hover); }',
+      '.ahub-session-hist { flex: none; align-self: center; padding: 2px 7px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l1);',
+      '  background: transparent; color: var(--dsw-alias-label-tertiary); font-size: 10px; cursor: pointer; font-family: inherit; }',
+      '.ahub-session-hist:hover { color: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); }',
+      '.ahub-session-check { color: var(--dsw-alias-brand-primary); font-size: 10px; margin-left: 4px; font-weight: 600; }',
       '.ahub-session-title { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }',
       '.ahub-session-meta { display: flex; align-items: center; gap: 6px; font-size: 10px; color: var(--dsw-alias-label-tertiary); }',
       '.ahub-session-badge { padding: 0 5px; border-radius: 8px; font-size: 9px; color: var(--dsw-alias-brand-primary);',
@@ -1020,6 +1292,38 @@
       '.ahub-cmd { padding: 1px 7px; border-radius: 9px; border: 1px solid var(--dsw-alias-border-l1); background: transparent;',
       '  color: var(--dsw-alias-label-secondary); font-size: 10px; cursor: pointer; font-family: inherit; }',
       '.ahub-cmd:hover { color: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); }',
+      /* ---- agy 会话历史弹窗 ---- */
+      '.ahub-modal-backdrop { position: fixed; inset: 0; z-index: 9999; background: rgba(0,0,0,0.45);',
+      '  display: flex; align-items: center; justify-content: center; }',
+      '.ahub-modal { width: min(720px, calc(100vw - 48px)); max-height: min(640px, calc(100vh - 96px));',
+      '  display: flex; flex-direction: column; border-radius: 10px; overflow: hidden;',
+      '  border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-overlay, var(--dsw-alias-bg-base));',
+      '  box-shadow: 0 12px 40px rgba(0,0,0,0.35); }',
+      '.ahub-modal-head { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--dsw-alias-border-l1); }',
+      '.ahub-modal-title { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-primary);',
+      '  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+      '.ahub-modal-sub { font-size: 10px; color: var(--dsw-alias-label-tertiary);',
+      '  font-family: var(--dsh-alias-font-mono, var(--dsw-alias-font-mono, ui-monospace, monospace)); }',
+      '.ahub-modal-close { border: none; background: transparent; color: var(--dsw-alias-label-secondary); font-size: 12px;',
+      '  padding: 3px 8px; border-radius: 6px; cursor: pointer; font-family: inherit; }',
+      '.ahub-modal-close:hover { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }',
+      '.ahub-modal-body { overflow: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }',
+      '.ahub-hist { display: flex; flex-direction: column; gap: 3px; }',
+      '.ahub-hist-role { font-size: 10px; letter-spacing: 0.5px; color: var(--dsw-alias-label-tertiary); }',
+      '.ahub-hist-user .ahub-hist-role { color: var(--dsw-alias-brand-primary); }',
+      '.ahub-hist-text { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-primary); white-space: pre-wrap; word-break: break-word; }',
+      '.ahub-hist-user .ahub-hist-text { padding: 6px 10px; border-radius: 8px; background: var(--dsw-alias-interactive-bg-hover); }',
+      '.ahub-hist-thought { border-left: 2px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1)); padding-left: 8px; }',
+      '.ahub-hist-thought summary { font-size: 10px; color: var(--dsw-alias-label-tertiary); cursor: pointer; user-select: none; }',
+      '.ahub-hist-thought .ahub-hist-text { color: var(--dsw-alias-label-secondary); font-size: 11px; }',
+      '.ahub-hist-tool { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; padding: 3px 8px; border-radius: 6px;',
+      '  background: var(--dsw-alias-interactive-bg-hover); }',
+      '.ahub-hist-tool-name { font-size: 11px; color: var(--dsw-alias-label-secondary);',
+      '  font-family: var(--dsw-alias-font-mono, ui-monospace, monospace); }',
+      '.ahub-hist-tool-status { font-size: 10px; color: var(--dsw-alias-label-tertiary); }',
+      '.ahub-hist-tool-title { font-size: 10px; color: var(--dsw-alias-label-tertiary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+      '.ahub-hist-empty { font-size: 12px; color: var(--dsw-alias-label-tertiary); padding: 24px 0; text-align: center; }',
+      '.ahub-hist-error { color: var(--dsw-alias-state-error-primary); }',
       /* ---- 工具卡进度 ---- */
       '.agy-live-running { color: var(--dsw-alias-brand-primary); }',
       '.agy-live-step { font-size: 11px; line-height: 17px; color: var(--dsw-alias-label-secondary);',
