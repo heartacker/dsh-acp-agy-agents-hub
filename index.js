@@ -1295,9 +1295,18 @@ export async function apply(ctx, config) {
     for (const id of acpRuntimes.keys()) getAgentCatalog(id).then(() => persistCatalogsSoon(), () => {})
   }, 2_000)
 
-  const webServer = typeof ctx.get === 'function' ? ctx.get('webServer') : undefined
-  const connection = typeof ctx.get === 'function' ? ctx.get('connection') : undefined
-  if (webServer !== undefined && typeof webServer.register === 'function') {
+  /**
+   * Web routes mount through ctx.inject: ctx.get(name) is strict — it
+   * returns undefined until the providing fiber is active — and apply()
+   * awaits module imports first, so a boot race could silently skip every
+   * /agent-hub/* route while tools kept working (capsule 404s, tools fine).
+   * The injected sub-plugin starts only once webServer + connection are
+   * live, mirroring the commands mount at the bottom of apply().
+   */
+  const mountWebRoutes = routeCtx => {
+    const webServer = routeCtx?.webServer ?? (typeof routeCtx?.get === 'function' ? routeCtx.get('webServer') : undefined)
+    const connection = routeCtx?.connection ?? (typeof routeCtx?.get === 'function' ? routeCtx.get('connection') : undefined)
+    if (webServer === undefined || typeof webServer.register !== 'function') return
     const guard = req => (connection !== undefined && typeof connection.requestRejection === 'function'
       ? connection.requestRejection(req)
       : undefined)
@@ -2070,6 +2079,7 @@ export async function apply(ctx, config) {
       },
     }), 'dsh-agent-hub: GET /agent-hub/commands')
   }
+  ctx.inject(['webServer', 'connection'], mountWebRoutes)
 
   // Prompt guidance is best-effort: an unknown section-order constant or a
   // systemPrompt surface without .section must not fail the plugin load.
