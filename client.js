@@ -10,6 +10,7 @@
        2. 模型隔离（2A）：拦截 ctx.modelDirectories.directoryFor 的 store.getSnapshot，
           按当前会话的接管者过滤模型选择器分组——DSH 只显示原生模型，AGY 只显示
           当前协议（ACP/直连）的 AGY 模型，Copilot 等 ACP 只显示其自身模型。
+          模型选择统一且仅在右侧原生选择器进行，左侧胶囊面板不提供模型列表。
        3. antigravity 工具卡的实时进度视图（轮询宿主 /agent-hub/progress）。
        样式全部使用 DSH 注册的主题 token（--dsw-alias-*），明暗主题自动跟随。 */
     const React = require('react')
@@ -177,7 +178,7 @@
       const spec = resolveTransportSpec(agent, transport, data?.prefs)
       if (!spec) return null
       // 优先还原右侧选择器在该引擎上的最近选择（模型统一在右边选），
-      // 其次才是面板保存的默认，最后才落到第一个模型。
+      // 其次才是宿主持久化的上次选择，最后才落到第一个模型。
       const remembered = lastHubSelections.get(spec.provider) ?? ''
       const savedModel = data?.prefs?.byBackend?.[spec.id]?.model ?? ''
       const models = Array.isArray(spec.models) ? spec.models : []
@@ -795,12 +796,8 @@
           activeAgent?.kind === 'agy' ? activeAgyTransport : undefined,
           data?.prefs,
         )
-        const models = spec?.models ?? []
         const modes = spec?.modes ?? []
-        const backendPrefs = (spec && data?.prefs?.byBackend?.[spec.id]) ?? { model: '', mode: '' }
-        const effectiveModel = (currentModel?.provider === spec?.provider && currentModel?.model)
-          ? currentModel.model
-          : backendPrefs.model
+        const backendPrefs = (spec && data?.prefs?.byBackend?.[spec.id]) ?? { mode: '' }
 
         return h('div', { ref: menuRef, className: 'ahub-menu', style, role: 'dialog' },
           h('div', { className: 'ahub-menu-head' },
@@ -819,38 +816,7 @@
                 style: { cursor: 'pointer' },
                 onClick: () => load(sessionId),
               }, `${spec.error || '该后端当前离线'}（点击重试）`)
-            : h('div', { className: 'ahub-models' },
-                (models.length > 0 ? models : [{ id: 'default', label: activeAgent?.label ?? 'default' }])
-                  .map(model => {
-                    const checked = effectiveModel === model.id
-                    return h('button', {
-                      key: model.id,
-                      type: 'button',
-                      className: 'ahub-model' + (checked ? ' ahub-model-on' : ''),
-                      disabled: busy,
-                      title: model.id,
-                      onClick: async () => {
-                        setBusy(true)
-                        setError('')
-                        try {
-                          await selectOnSession(sessionId, activeAgent, {
-                            transport: activeAgent?.kind === 'agy' ? activeAgyTransport : undefined,
-                            providerOverride: spec?.provider,
-                            modelOverride: model.id,
-                          })
-                          setPopover(null)
-                        } catch (e) {
-                          setError(e instanceof Error ? e.message : String(e))
-                        } finally {
-                          setBusy(false)
-                        }
-                      },
-                    },
-                      h('span', { className: 'ahub-model-label' }, model.label || model.id),
-                      h('span', { className: 'ahub-model-id' }, model.id),
-                      checked ? h('span', { className: 'ahub-model-check' }, '✓') : null)
-                  }),
-              ),
+            : null,
           modes.length > 0 && spec
             ? h('div', { className: 'ahub-modes' },
                 h('span', { className: 'ahub-modes-label' }, '模式'),
@@ -1071,7 +1037,7 @@
               isOffline ? 'ahub-seg-offline' : '',
             ].filter(Boolean).join(' ')
             const title = isActive
-              ? `当前由 ${agent.label} 接管${isRunning ? '（运行中）' : ''}（点击查看详情 / 模型 / 模式）`
+              ? `当前由 ${agent.label} 接管${isRunning ? '（运行中）' : ''}（点击查看详情 / 模式；模型在右侧选择器切换）`
               : isOffline
                 ? `${agent.label} 当前不可用（点击重试）`
                 : (isRunning
@@ -1182,13 +1148,11 @@
     /* 全部走 DSH 注册主题 token（--dsw-alias-*），明暗自动跟随。 */
     const CSS = [
       /* ---- 大胶囊 + 图标分段（segmented control） ---- */
+      /* 大胶囊不画外框（连 hover 与接管染色一并隐藏）：只保留底色胶囊与
+         图标分段；需要边框时恢复 border 声明即可（见 git 历史 559ca46）。 */
       '.ahub-group { display: inline-flex; align-items: center; gap: 3px; height: 30px; padding: 2px;',
-      '  border: 1.5px solid var(--dsw-alias-border-l3, var(--dsw-alias-border-l2, rgba(128,128,128,0.4))); border-radius: 15px;',
+      '  border: none; border-radius: 15px;',
       '  background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,0.12)); }',
-      '.ahub-group:hover { border-color: var(--dsw-alias-border-l4, var(--dsw-alias-border-l3)); }',
-      /* 被外部 Agent 接管时，大胶囊边框染上主题色，一眼可辨当前窗口被谁接管 */
-      '.ahub-group-takeover, .ahub-group-takeover:hover {',
-      '  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 65%, var(--dsw-alias-border-l3, rgba(128,128,128,0.4))); }',
       '.ahub-seg { position: relative; display: inline-flex; align-items: center; justify-content: center;',
       '  width: 40px; height: 24px; padding: 0; border: none; border-radius: 9px; background: transparent;',
       '  color: var(--dsw-alias-label-secondary); cursor: pointer; user-select: none; font-family: inherit;',
@@ -1243,18 +1207,6 @@
       '.ahub-btn-primary { background: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); color: #fff; font-weight: 500; }',
       '.ahub-btn-danger { background: var(--dsw-alias-state-error-primary); border-color: var(--dsw-alias-state-error-primary); color: #fff; font-weight: 500; }',
       '.ahub-btn:disabled { opacity: 0.55; cursor: default; }',
-      /* ---- 模型列表 ---- */
-      '.ahub-models { display: flex; flex-direction: column; gap: 1px; max-height: 220px; overflow: auto; }',
-      '.ahub-model { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border: none; border-radius: 6px;',
-      '  background: transparent; color: var(--dsw-alias-label-primary); font-size: 12px; text-align: left;',
-      '  cursor: pointer; font-family: inherit; }',
-      '.ahub-model:hover { background: var(--dsw-alias-interactive-bg-hover); }',
-      '.ahub-model-on { background: var(--dsw-alias-interactive-bg-hover); }',
-      '.ahub-model-label { flex: none; font-weight: 500; }',
-      '.ahub-model-id { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;',
-      '  color: var(--dsw-alias-label-tertiary); font-size: 10px;',
-      '  font-family: var(--dsw-alias-font-mono, ui-monospace, monospace); }',
-      '.ahub-model-check { flex: none; color: var(--dsw-alias-brand-primary); font-size: 11px; }',
       /* ---- 模式 & 协议 chips ---- */
       '.ahub-modes { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 6px 4px 2px; }',
       '.ahub-modes-label { color: var(--dsw-alias-label-tertiary); font-size: 10px; padding-right: 2px; }',
