@@ -6,7 +6,9 @@
           一个大胶囊内并排显示各独立小胶囊（DSH 原生 / AGY / 配置的 acpAgents），
           亮谁就代表当前窗口被谁接管，真实同步当前会话的 provider/binding；
           空闲时点击小胶囊即可无缝切换接管者，运行中点击会阻止直接切换并弹出
-          确认（取消 / 强行中断并切换）。
+          确认（取消 / 强行中断并切换）；窄容器（卡片 ≤560px，手机 / 窄分栏，
+          与宿主 composer 同一 @container 断点）下大胶囊折叠为单按钮，点按
+          先弹出接管者列表再选择，避免分段被挤压。
        2. 模型隔离（2A）：拦截 ctx.modelDirectories.directoryFor 的 store.getSnapshot，
           按当前会话的接管者过滤模型选择器分组——DSH 只显示原生模型，AGY 只显示
           当前协议（ACP/直连）的 AGY 模型，Copilot 等 ACP 只显示其自身模型。
@@ -206,10 +208,18 @@
       copilot: '<svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg"><path fill="#8B949E" d="M8 1.8c-3.2 0-5.8 2.3-5.8 5.2v2.4c0 .9.7 1.6 1.6 1.6h8.4c.9 0 1.6-.7 1.6-1.6V7c0-2.9-2.6-5.2-5.8-5.2z"/><rect x="3.6" y="6.2" width="8.8" height="2.6" rx="1.3" fill="#24292F"/><path fill="#8B949E" d="M5.2 11.6h5.6v1.2c0 .5-.4.9-.9.9H6.1c-.5 0-.9-.4-.9-.9z"/></svg>',
     }
 
+    /* 内联 SVG 的渐变 id 必须逐实例唯一：分段组 / 折叠按钮 / 列表行会同时
+       渲染多个 AGY 轨道 SVG，同名 id 时引用解析到文档里第一个定义——若它
+       恰好位于 display:none 子树（窄屏折叠隐藏的分段组），渐变不可渲染，
+       图标就只剩渐变外那颗实心小圆点。 */
+    let logoSeq = 0
     function renderSegmentLogo(agent) {
       const svg = SEGMENT_LOGOS[agent?.id]
       if (svg !== undefined) {
-        return h('span', { className: 'ahub-seg-logo', 'aria-hidden': 'true', dangerouslySetInnerHTML: { __html: svg } })
+        const html = agent?.id === 'agy'
+          ? svg.split('ahubAgyGrad').join(`ahubAgyGrad${++logoSeq}`)
+          : svg
+        return h('span', { className: 'ahub-seg-logo', 'aria-hidden': 'true', dangerouslySetInnerHTML: { __html: html } })
       }
       const letter = String(agent?.label ?? agent?.id ?? '?').trim().slice(0, 1).toUpperCase() || '?'
       return h('span', { className: 'ahub-seg-letter', 'aria-hidden': 'true' }, letter)
@@ -307,8 +317,8 @@
         setBusy(true)
         setError('')
         try {
-          const qs = sessionId !== '' ? `?sessionId=${encodeURIComponent(sessionId)}` : ''
-          const next = await getJson(`/agent-hub/agents${qs}&refresh=1`)
+          const qs = sessionId !== '' ? `?sessionId=${encodeURIComponent(sessionId)}&refresh=1` : '?refresh=1'
+          const next = await getJson(`/agent-hub/agents${qs}`)
           setData(next)
           if (stalePollTimerRef.current !== null) {
             clearTimeout(stalePollTimerRef.current)
@@ -714,9 +724,44 @@
         const rect = groupRef.current?.getBoundingClientRect()
         const style = {
           position: 'fixed',
-          left: `${Math.max(8, rect?.left ?? 0)}px`,
+          // 左边缘跟随胶囊，但夹在视口内：324px 宽 + 8px 边距，窄屏不溢出。
+          left: `${Math.max(8, Math.min(rect?.left ?? 0, (window.innerWidth ?? 0) - 336))}px`,
           bottom: `${(window.innerHeight ?? 0) - (rect?.top ?? 0) + 8}px`,
           zIndex: 90,
+        }
+
+        // 窄容器折叠后的接管者列表：点行等价于点对应分段（切换 / 详情 /
+        // 运行中确认 / 不可用重试，复用 handlePillClick 的全部分支）。
+        if (popover?.kind === 'agents') {
+          return h('div', { ref: menuRef, className: 'ahub-menu ahub-menu-agents', style, role: 'menu', 'aria-label': '选择接管者' },
+            h('div', { className: 'ahub-menu-head' },
+              h('span', { className: 'ahub-menu-title' }, '选择接管者'),
+            ),
+            h('div', { className: 'ahub-agents' },
+              agents.map(agent => {
+                const isActive = agent.id === activeOwner
+                const isOffline = agent.available === false
+                return h('button', {
+                  key: agent.id,
+                  type: 'button',
+                  role: 'menuitem',
+                  disabled: busy,
+                  className: 'ahub-agent-row' + (isActive ? ' ahub-agent-row-on' : ''),
+                  title: isActive
+                    ? `${agent.label} 正在接管（点击查看模式；模型在右侧选择器切换）`
+                    : (isOffline ? `${agent.label} 当前不可用（点击重试）` : `切换当前窗口由 ${agent.label} 接管`),
+                  onClick: () => handlePillClick(agent),
+                },
+                  h(SegmentLogo, { agent }),
+                  h('span', { className: 'ahub-agent-label' }, agent.label),
+                  isActive
+                    ? h('span', { className: 'ahub-status-tag' + (isRunning ? ' ahub-status-running' : '') }, isRunning ? '运行中' : '当前')
+                    : (isOffline ? h('span', { className: 'ahub-status-tag' }, '不可用') : null),
+                )
+              }),
+            ),
+            h('div', { className: 'ahub-menu-foot' }, '空闲时选择即切换接管者；运行中会先确认再切换。'),
+          )
         }
 
         if (popover?.kind === 'running') {
@@ -724,7 +769,7 @@
           const targetDesc = popover.transport !== undefined
             ? `AGY (${popover.transport === 'acp' ? 'ACP' : '直连'})`
             : (target?.label ?? '')
-          return h('div', { ref: menuRef, className: 'ahub-menu', style, role: 'dialog' },
+          return h('div', { ref: menuRef, className: 'ahub-menu ahub-menu-slim', style, role: 'dialog' },
             h('div', { className: 'ahub-menu-head' },
               h('span', { className: 'ahub-menu-title' }, `${activeAgent?.label ?? activeOwner} 正在运行`),
               h('span', { className: 'ahub-status-tag ahub-status-running' }, '运行中'),
@@ -751,7 +796,7 @@
 
         if (popover?.kind === 'offline') {
           const target = popover.targetAgent
-          return h('div', { ref: menuRef, className: 'ahub-menu', style, role: 'dialog' },
+          return h('div', { ref: menuRef, className: 'ahub-menu ahub-menu-slim', style, role: 'dialog' },
             h('div', { className: 'ahub-menu-head' },
               h('span', { className: 'ahub-menu-title' }, `${target.label} 当前不可用`),
               h('span', { className: 'ahub-status-tag' }, '不可用'),
@@ -778,7 +823,7 @@
 
         /* active popover */
         if (activeAgent?.kind === 'native') {
-          return h('div', { ref: menuRef, className: 'ahub-menu', style, role: 'dialog' },
+          return h('div', { ref: menuRef, className: 'ahub-menu ahub-menu-slim', style, role: 'dialog' },
             h('div', { className: 'ahub-menu-head' },
               h('span', { className: 'ahub-menu-title' }, 'DSH 原生'),
               h('span', { className: 'ahub-status-tag' + (isRunning ? ' ahub-status-running' : '') }, isRunning ? '运行中' : '空闲'),
@@ -957,7 +1002,7 @@
                     disabled: busy,
                     title: cmd.description !== '' ? cmd.description : cmd.name,
                     onClick: () => {
-                      try { navigator.clipboard?.writeText(cmd.name) } catch { /* clipboard unavailable */ }
+                      try { navigator.clipboard?.writeText(cmd.name)?.catch(() => {}) } catch { /* clipboard unavailable */ }
                       setNotice(`已复制 ${cmd.name}`)
                     },
                   }, cmd.name)),
@@ -1013,13 +1058,18 @@
                   ? h('div', { className: 'ahub-hist-empty' }, '（该会话没有可回放的历史记录）')
                   : (history?.turns ?? []).map(renderHistoryTurn))))
 
+      /* 窄容器折叠：两个变体常驻 DOM（分段组 + 单按钮），由 CSS @container
+         （composer 卡片 ≤560px，与宿主同一断点）决定显示哪个，避免 JS 监听
+         宽度带来的闪烁。折叠按钮只显示当前接管者 logo，点按弹出接管者列表。 */
+      const compactTitle = `当前由 ${activeAgent?.label ?? activeOwner} 接管${isRunning ? '（运行中）' : ''}（点击选择接管者）`
+
       return h(React.Fragment, null,
         h('div', {
           ref: groupRef,
           className: activeOwner !== 'dsh' ? 'ahub-group ahub-group-takeover' : 'ahub-group',
           role: 'group',
           'aria-label': '当前窗口接管者',
-          title: '当前窗口接管者（左键切换 / 中键强制刷新目录）',
+          title: '当前窗口接管者（点击切换 / 中键强制刷新目录）',
           onMouseDown: e => { if (e?.button === 1) e.preventDefault() },
           onAuxClick: e => {
             if (e?.button !== 1) return
@@ -1027,39 +1077,57 @@
             forceRefreshCatalogs()
           },
         },
-          agents.map(agent => {
-            const isActive = agent.id === activeOwner
-            const isOffline = agent.available === false
-            const classes = [
-              'ahub-seg',
-              isActive ? 'ahub-seg-active' : '',
-              !isActive && isRunning ? 'ahub-seg-busy' : '',
-              isOffline ? 'ahub-seg-offline' : '',
-            ].filter(Boolean).join(' ')
-            const title = isActive
-              ? `当前由 ${agent.label} 接管${isRunning ? '（运行中）' : ''}（点击查看详情 / 模式；模型在右侧选择器切换）`
-              : isOffline
-                ? `${agent.label} 当前不可用（点击重试）`
-                : (isRunning
-                    ? `${activeAgent?.label ?? activeOwner} 正在运行，点击可选择强行中断并切换到 ${agent.label}`
-                    : `切换当前窗口由 ${agent.label} 接管`)
-            return h('button', {
-              key: agent.id,
-              type: 'button',
-              className: classes,
-              disabled: busy,
-              title,
-              'aria-pressed': isActive ? 'true' : 'false',
-              'aria-label': agent.label,
-              onClick: () => handlePillClick(agent),
-            },
-              isActive
-                ? h('span', { className: 'ahub-dot' + (isRunning ? ' ahub-dot-running' : ''), 'aria-hidden': 'true' })
-                : null,
-              h(SegmentLogo, { agent }),
-              isOffline ? h('span', { className: 'ahub-seg-warn', 'aria-hidden': 'true' }, '!') : null,
-            )
-          }),
+          h('span', { className: 'ahub-segs' },
+            agents.map(agent => {
+              const isActive = agent.id === activeOwner
+              const isOffline = agent.available === false
+              const classes = [
+                'ahub-seg',
+                isActive ? 'ahub-seg-active' : '',
+                !isActive && isRunning ? 'ahub-seg-busy' : '',
+                isOffline ? 'ahub-seg-offline' : '',
+              ].filter(Boolean).join(' ')
+              const title = isActive
+                ? `当前由 ${agent.label} 接管${isRunning ? '（运行中）' : ''}（点击查看详情 / 模式；模型在右侧选择器切换）`
+                : isOffline
+                  ? `${agent.label} 当前不可用（点击重试）`
+                  : (isRunning
+                      ? `${activeAgent?.label ?? activeOwner} 正在运行，点击可选择强行中断并切换到 ${agent.label}`
+                      : `切换当前窗口由 ${agent.label} 接管`)
+              return h('button', {
+                key: agent.id,
+                type: 'button',
+                className: classes,
+                disabled: busy,
+                title,
+                'aria-pressed': isActive ? 'true' : 'false',
+                'aria-label': agent.label,
+                onClick: () => handlePillClick(agent),
+              },
+                isActive
+                  ? h('span', { className: 'ahub-dot' + (isRunning ? ' ahub-dot-running' : ''), 'aria-hidden': 'true' })
+                  : null,
+                h(SegmentLogo, { agent }),
+                isOffline ? h('span', { className: 'ahub-seg-warn', 'aria-hidden': 'true' }, '!') : null,
+              )
+            }),
+          ),
+          h('button', {
+            type: 'button',
+            className: 'ahub-seg ahub-seg-compact',
+            disabled: busy,
+            title: compactTitle,
+            'aria-haspopup': 'menu',
+            'aria-expanded': popover?.kind === 'agents' ? 'true' : 'false',
+            'aria-label': compactTitle,
+            onClick: () => setPopover(popover?.kind === 'agents' ? null : { kind: 'agents' }),
+          },
+            isRunning ? h('span', { className: 'ahub-dot ahub-dot-running', 'aria-hidden': 'true' }) : null,
+            h(SegmentLogo, { key: activeAgent?.id ?? 'compact', agent: activeAgent }),
+            activeAgent?.available === false ? h('span', { className: 'ahub-seg-warn', 'aria-hidden': 'true' }, '!') : null,
+            h('svg', { className: 'ahub-caret', viewBox: '0 0 8 8', 'aria-hidden': 'true' },
+              h('path', { d: 'M1.2 2.6 4 5.4 6.8 2.6', fill: 'none', stroke: 'currentColor', strokeWidth: '1.4', strokeLinecap: 'round', strokeLinejoin: 'round' })),
+          ),
         ),
         popover !== null ? portalOrInline(renderPopover()) : null,
         history !== null ? portalOrInline(renderHistoryModal()) : null,
@@ -1150,7 +1218,7 @@
       /* ---- 大胶囊 + 图标分段（segmented control） ---- */
       /* 大胶囊不画外框（连 hover 与接管染色一并隐藏）：只保留底色胶囊与
          图标分段；需要边框时恢复 border 声明即可（见 git 历史 559ca46）。 */
-      '.ahub-group { display: inline-flex; align-items: center; gap: 3px; height: 30px; padding: 2px;',
+      '.ahub-group { display: inline-flex; align-items: center; gap: 3px; height: 30px; padding: 2px; flex: none;',
       '  border: none; border-radius: 15px;',
       '  background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,0.12)); }',
       '.ahub-seg { position: relative; display: inline-flex; align-items: center; justify-content: center;',
@@ -1181,8 +1249,22 @@
       '.ahub-seg-letter { width: 18px; height: 18px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;',
       '  flex: none; font-size: 11px; font-weight: 700; line-height: 1; color: var(--dsw-alias-brand-primary);',
       '  background: var(--dsw-alias-interactive-bg-hover); }',
+      /* 窄容器折叠：composer 卡片 ≤560px（与宿主同一 @container 断点，手机 /
+         窄分栏）时，分段组隐藏、单按钮显示；宽容器反之。纯 CSS 切换。 */
+      '.ahub-segs { display: inline-flex; align-items: center; gap: 3px; min-width: 0; }',
+      '.ahub-seg-compact { display: none; width: auto; min-width: 40px; gap: 4px; padding: 0 9px; }',
+      '@container (max-width: 560px) {',
+      '  .ahub-segs { display: none; }',
+      '  .ahub-seg-compact { display: inline-flex; }',
+      '}',
+      '.ahub-caret { width: 8px; height: 8px; flex: none; color: var(--dsw-alias-label-tertiary); }',
       /* ---- 弹层（popover 用 bg-overlay） ---- */
-      '.ahub-menu { width: 324px; max-height: 56vh; overflow: auto; padding: 8px;',
+      '.ahub-menu { width: 324px; max-width: calc(100vw - 16px); max-height: 56vh; overflow: auto; padding: 8px;',
+      /* 简单弹层（运行中与不可用确认 / DSH 原生详情）内容少，用窄版宽度，
+         避免手机上出现大片空白；富内容详情保持 324px。 */
+      '.ahub-menu-slim { width: 272px; }',
+      /* 接管者列表是纯选择器，行内长标签省略号截断，手机上更轻巧。 */
+      '.ahub-menu-agents { width: 216px; }',
       '  background: var(--dsw-alias-bg-overlay, var(--dsw-alias-bg-base)); color: var(--dsw-alias-label-primary);',
       '  border: 1px solid var(--dsw-alias-border-l1); border-radius: 10px;',
       '  box-shadow: 0 8px 24px rgba(0,0,0,0.22); font-size: 12px; }',
@@ -1207,6 +1289,15 @@
       '.ahub-btn-primary { background: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); color: #fff; font-weight: 500; }',
       '.ahub-btn-danger { background: var(--dsw-alias-state-error-primary); border-color: var(--dsw-alias-state-error-primary); color: #fff; font-weight: 500; }',
       '.ahub-btn:disabled { opacity: 0.55; cursor: default; }',
+      /* ---- 接管者列表（窄屏折叠弹层） ---- */
+      '.ahub-agents { display: flex; flex-direction: column; gap: 1px; }',
+      '.ahub-agent-row { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border: none;',
+      '  border-radius: 6px; background: transparent; color: var(--dsw-alias-label-primary); font-size: 12px;',
+      '  text-align: left; cursor: pointer; font-family: inherit; }',
+      '.ahub-agent-row:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }',
+      '.ahub-agent-row-on { background: var(--dsw-alias-interactive-bg-hover); }',
+      '.ahub-agent-row:disabled { opacity: 0.55; cursor: default; }',
+      '.ahub-agent-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }',
       /* ---- 模式 & 协议 chips ---- */
       '.ahub-modes { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 6px 4px 2px; }',
       '.ahub-modes-label { color: var(--dsw-alias-label-tertiary); font-size: 10px; padding-right: 2px; }',
@@ -1289,6 +1380,14 @@
       '  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }',
       '.agy-toolview-status { font-size: 11px; color: var(--dsw-alias-label-tertiary); flex: none; font-variant-numeric: tabular-nums; }',
       '.agy-toolview-usage { font-size: 11px; color: var(--dsw-alias-label-tertiary); font-variant-numeric: tabular-nums; }',
+      /* ---- 新建会话 hero:鲸鱼 logo 从标题同行移到标题上方(居中) ----
+         宿主 EmptyHero 的鱼标与标题是同一行内两个换行单元,把鱼标容器撑满
+         一行即可触发宿主自身的换行形态(独占一行、居中、行距 12px),无需
+         改宿主。类名后缀取宿主 CSS modules 编译产物的稳定语义名,用
+         [class$=] 匹配以免宿主升级更换哈希前缀后失效;如需恢复宿主默认
+         (logo 与标题同行),删除本段即可。 */
+      '[class$="_fishHitbox"] { width: 100%; justify-content: center; }',
+      '[class$="_fishHitbox"] > svg { width: 44px; height: auto; }',
     ].join('\n')
 
     return {
