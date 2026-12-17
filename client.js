@@ -1187,6 +1187,7 @@
       const [prefsData, setPrefsData] = useState(null)
       const [draft, setDraft] = useState(null)
       const [canEdit, setCanEdit] = useState(false)
+      const [originalAgentsKey, setOriginalAgentsKey] = useState('[]')
       const [probing, setProbing] = useState(false)
       const [saving, setSaving] = useState(false)
       const [notice, setNotice] = useState('')
@@ -1207,7 +1208,18 @@
         try {
           const next = await getJson('/agent-hub/settings')
           const config = next?.config && typeof next.config === 'object' && !Array.isArray(next.config) ? next.config : {}
-          setDraft({ ...config })
+          // acpAgents 转成编辑器友好的形状（args 拍平成空格分隔的文本）。
+          const agents = (Array.isArray(config.acpAgents) ? config.acpAgents : []).map(entry => ({
+            id: String(entry?.id ?? ''),
+            label: String(entry?.label ?? ''),
+            command: String(entry?.command ?? ''),
+            argsText: Array.isArray(entry?.args) ? entry.args.join(' ') : String(entry?.args ?? ''),
+            framing: entry?.framing === 'ndjson' ? 'ndjson' : entry?.framing === 'lsp' ? 'lsp' : '',
+            initialize: entry?.initialize === 'best-effort' ? 'best-effort' : entry?.initialize === 'required' ? 'required' : '',
+          }))
+          const nextDraft = { ...config, acpAgents: agents }
+          setDraft(nextDraft)
+          setOriginalAgentsKey(JSON.stringify(agents))
           setCanEdit(next?.canEdit === true)
           setError('')
         } catch (e) {
@@ -1246,6 +1258,18 @@
         }
       }
       const setField = (key, value) => setDraft(prev => ({ ...(prev ?? {}), [key]: value }))
+      const setAgentField = (index, key, value) => setDraft(prev => ({
+        ...(prev ?? {}),
+        acpAgents: (Array.isArray(prev?.acpAgents) ? prev.acpAgents : []).map((entry, i) => (i === index ? { ...entry, [key]: value } : entry)),
+      }))
+      const addAgent = () => setDraft(prev => ({
+        ...(prev ?? {}),
+        acpAgents: [...(Array.isArray(prev?.acpAgents) ? prev.acpAgents : []), { id: '', label: '', command: '', argsText: '', framing: '', initialize: '' }],
+      }))
+      const removeAgent = index => setDraft(prev => ({
+        ...(prev ?? {}),
+        acpAgents: (Array.isArray(prev?.acpAgents) ? prev.acpAgents : []).filter((_, i) => i !== index),
+      }))
       const save = async () => {
         if (saving || draft === null) return
         setSaving(true)
@@ -1266,6 +1290,24 @@
         for (const key of ['toolTimeoutMs', 'maxOutputChars']) {
           const raw = String(draft[key] ?? '').trim()
           if (raw !== '') patch[key] = Number(raw)
+        }
+        // acpAgents 仅在相对加载时快照有变化才提交，避免无谓的配置重写。
+        const agentsKey = JSON.stringify(Array.isArray(draft.acpAgents) ? draft.acpAgents : [])
+        if (agentsKey !== originalAgentsKey) {
+          patch.acpAgents = (Array.isArray(draft.acpAgents) ? draft.acpAgents : []).map(entry => {
+            const id = String(entry?.id ?? '').trim()
+            const command = String(entry?.command ?? '').trim()
+            const label = String(entry?.label ?? '').trim()
+            const argsText = String(entry?.argsText ?? '').trim()
+            return {
+              ...(id !== '' ? { id } : {}),
+              ...(label !== '' && label !== id ? { label } : {}),
+              ...(command !== '' ? { command } : {}),
+              ...(argsText !== '' ? { args: argsText.split(/\s+/) } : {}),
+              ...(entry?.framing === 'lsp' || entry?.framing === 'ndjson' ? { framing: entry.framing } : {}),
+              ...(entry?.initialize === 'required' || entry?.initialize === 'best-effort' ? { initialize: entry.initialize } : {}),
+            }
+          })
         }
         let saved = false
         let message = ''
@@ -1352,6 +1394,71 @@
                   .map(backend => h('option', { value: String(backend.id), key: String(backend.id) }, backendLabel(backend)))),
               ),
         ),
+        draft === null
+          ? null
+          : h('div', { className: 'ahub-set-card' },
+              h('div', { className: 'ahub-set-head' },
+                h('div', { className: 'ahub-set-title' }, '额外 ACP 后端（acpAgents）'),
+                h('button', { className: 'ahub-set-btn', onClick: addAgent, disabled: !canEdit }, '＋ 添加'),
+              ),
+              h('div', { className: 'ahub-set-hint' },
+                '每个条目一个常驻 ACP 进程 + provider acp-<id>；id 兼作斜杠命令前缀（如 /copilot …）。args 用空格分隔。'),
+              !Array.isArray(draft.acpAgents) || draft.acpAgents.length === 0
+                ? h('div', { className: 'ahub-set-hint' }, '未配置额外后端。')
+                : draft.acpAgents.map((entry, index) => h('div', { className: 'ahub-set-agent', key: 'acp-' + index },
+                    h('div', { className: 'ahub-set-grid' },
+                      h('input', {
+                        className: 'ahub-set-input',
+                        placeholder: 'id（如 copilot）',
+                        value: String(entry?.id ?? ''),
+                        onChange: e => setAgentField(index, 'id', e.target.value),
+                        disabled: !canEdit,
+                      }),
+                      h('input', {
+                        className: 'ahub-set-input',
+                        placeholder: '显示名（如 GitHub Copilot）',
+                        value: String(entry?.label ?? ''),
+                        onChange: e => setAgentField(index, 'label', e.target.value),
+                        disabled: !canEdit,
+                      }),
+                      h('input', {
+                        className: 'ahub-set-input',
+                        placeholder: 'command（如 copilot.exe）',
+                        value: String(entry?.command ?? ''),
+                        onChange: e => setAgentField(index, 'command', e.target.value),
+                        disabled: !canEdit,
+                      }),
+                      h('input', {
+                        className: 'ahub-set-input',
+                        placeholder: 'args（空格分隔，如 --acp）',
+                        value: String(entry?.argsText ?? ''),
+                        onChange: e => setAgentField(index, 'argsText', e.target.value),
+                        disabled: !canEdit,
+                      }),
+                      h('select', {
+                        className: 'ahub-set-input',
+                        value: String(entry?.framing ?? ''),
+                        onChange: e => setAgentField(index, 'framing', e.target.value),
+                        disabled: !canEdit,
+                      },
+                        h('option', { value: '' }, '分帧：默认（lsp）'),
+                        h('option', { value: 'lsp' }, 'lsp（Content-Length）'),
+                        h('option', { value: 'ndjson' }, 'ndjson（行分帧）')),
+                      h('select', {
+                        className: 'ahub-set-input',
+                        value: String(entry?.initialize ?? ''),
+                        onChange: e => setAgentField(index, 'initialize', e.target.value),
+                        disabled: !canEdit,
+                      },
+                        h('option', { value: '' }, 'initialize：默认（required）'),
+                        h('option', { value: 'required' }, 'required（必须应答）'),
+                        h('option', { value: 'best-effort' }, 'best-effort（超时放行）')),
+                    ),
+                    h('div', { className: 'ahub-set-actions' },
+                      h('button', { className: 'ahub-set-btn', onClick: () => removeAgent(index), disabled: !canEdit }, '移除'),
+                    ),
+                  )),
+            ),
         h('div', { className: 'ahub-set-card' },
           h('div', { className: 'ahub-set-title' }, '运行偏好'),
           !canEdit && draft !== null
@@ -1464,7 +1571,7 @@
                       }, saving ? '保存中…' : '保存（插件自动重载）'))
                   : null,
                 h('div', { className: 'ahub-set-hint' },
-                  'acpAgents（额外 ACP Agent，如 Copilot）结构复杂，请在 profile 的 cordis.patch.yml 中编辑。'),
+                  '保存后全部偏好（含 acpAgents）经 configEditor 写回 profile，插件自动重载生效。'),
               ),
         ),
         error !== '' ? h('div', { className: 'ahub-set-error' }, error) : null,
@@ -1741,6 +1848,9 @@
       '.ahub-set-narrow { max-width: 160px; flex: none; }',
       '.ahub-set-area { resize: vertical; min-height: 64px; font-family: inherit; }',
       '.ahub-set-col { display: flex; flex-direction: column; gap: 4px; align-items: stretch; }',
+      '.ahub-set-agent { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;',
+      '  border: 1px dashed var(--dsw-alias-border-l1); border-radius: 10px; }',
+      '.ahub-set-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }',
       '.ahub-set-check { cursor: pointer; align-items: flex-start; }',
       '.ahub-set-check input { margin-top: 3px; flex: none; accent-color: var(--dsw-alias-brand-primary); }',
       '.ahub-set-actions { display: flex; justify-content: flex-end; gap: 8px; }',

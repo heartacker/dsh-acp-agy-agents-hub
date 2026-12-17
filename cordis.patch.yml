@@ -22,11 +22,12 @@
       name: 'dsh-acp-agy-agents-hub'
       config:
         permissions: skip   # skip = 全放行（配合宿主 never-ask 审批策略）；改回 ask = 每个 agy 工具调用走 DSH 审批
-        # 额外 ACP agent 示例：按需取消注释并填上本机已安装的 ACP CLI。
-        # acpAgents:
-        #   - id: copilot
-        #     label: GitHub Copilot
-        #     command: copilot.exe
-        #     args: ['--acp']
-        #     framing: ndjson          # 行分帧（agy acp 走默认 lsp Content-Length 分帧）
-        #     initialize: best-effort  # initialize 失败时不让该后端整体不可用
+        # 额外 ACP agent：本机 GitHub Copilot CLI（copilot.exe，经 GitHubCopilotCLI 安装）。
+        # 也可在 设置 → Agent Hub → 额外 ACP 后端 里增删改（configEditor 写回本行）。
+        acpAgents:
+          - id: copilot
+            label: GitHub Copilot
+            command: copilot.exe
+            args: ['--acp']
+            framing: ndjson          # 行分帧（agy acp 走默认 lsp Content-Length 分帧）
+            initialize: best-effort  # initialize 失败时不让该后端整体不可用

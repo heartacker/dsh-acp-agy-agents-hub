@@ -147,9 +147,12 @@ DSH 设置面板新增一级分区 **Agent Hub**（同时出现在「插件」�
 
 - **接管后端**：各后端可用状态 + 模型数 + **⟳ 立即嗅探**（等价胶囊中键刷新，主动拉起 agy 探测目录并写盘）；
 - **默认接管**：新会话外部 Agent 的默认后端（direct / antigravity-acp / acp-*）；
-- **运行偏好**：权限模式（skip/ask）、启动预热开关、斜杠命令绑定、agy 可执行文件、超时与截断上限、guidance —— 保存即写回 profile 行配置（configEditor），插件自动重载生效。
+- **运行偏好**：权限模式（skip/ask）、启动预热开关、斜杠命令绑定、agy 可执行文件、超时与截断上限、guidance —— 保存即写回 profile 行配置（configEditor），插件自动重载生效；
+- **额外 ACP 后端（acpAgents）**：条目增删改（id / label / command / args / framing / initialize），与其他偏好一起经 configEditor 写回并重载，校验规则与启动时一致（严格模式：非法条目直接报错，不静默丢弃）。
 
 目录探测是**懒加载**的（`probeOnStart: false` 默认）：只有主动嗅探、切换接管者或调用 antigravity_* 工具时才拉起 agy 进程；探测结果变化会发布 `llm/models-updated`，右侧模型选择器自动补全，无需重启。这样也顺带避免 Windows 上 agy 自身子进程弹出黑色控制台窗口的骚扰。
+
+兼容性：已在 DSH NEXT（0.3.0-rc.3）上核实——rc.1→rc.3 升级指南无一触及本插件的接口面，`settings.section` 契约未变，插件与设置分区正常运行。
 
 ## 斜杠命令
 
@@ -215,6 +218,8 @@ DSH 设置面板新增一级分区 **Agent Hub**（同时出现在「插件」�
 - `.dsh-debug/test-antigravity-apply.mjs`：apply() 干跑 + web 路由端到端
 - `.dsh-debug/test-commands-capture.mjs`：斜杠命令采集与绑定归一化
 - `.dsh-debug/test-copilot-acp.mjs`：NDJSON 帧格式 + copilot 真机
+- `.dsh-debug/verify-next.mjs`：DSH NEXT 运行时验证（acpAgents 校验器严格/宽松 + `agy models` 真机解析 + `copilot.exe --acp` ACP 真机握手，全部通过）
+- `.dsh-debug/render-smoke.mjs`：设置视图冒烟渲染（桩 React 执行 client.js factory，断言注册 + 分区/copilot 条目/后端行渲染，9/9 通过）
 
 ## 已知边界
 

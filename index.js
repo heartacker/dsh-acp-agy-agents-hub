@@ -93,7 +93,7 @@ function normalizeAgentCommandList(raw) {
 /** Cordis plugin id used by loader diagnostics. */
 export const name = 'tool-agent-hub'
 // Pure helpers exported for tests.
-export { summarizeTurn, parseModels, parseConversations, parseUsage, parseMcp, parseCompact, lastUserText, extractCwdFromMessages, buildPromptFromMessages, lastUserImageRefs, isHubProvider, ownerOfProvider, renderTurn, runAgy, AGY_MODES, AGY_EFFORTS, normalizeAgentCommandList }
+export { summarizeTurn, parseModels, parseConversations, parseUsage, parseMcp, parseCompact, lastUserText, extractCwdFromMessages, buildPromptFromMessages, lastUserImageRefs, isHubProvider, ownerOfProvider, renderTurn, runAgy, AGY_MODES, AGY_EFFORTS, normalizeAgentCommandList, normalizeAcpAgentEntries }
 
 /** loader (module importer), tools (registration), systemPrompt (guidance). */
 export const inject = ['loader', 'tools', 'systemPrompt']
@@ -173,6 +173,55 @@ const MAX_STEP_PARAMS_CHARS = 500
 
 function nonBlank(value) {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+}
+
+/**
+ * Normalize configured ACP agent entries (config key `acpAgents`). Invalid
+ * entries are reported through `warn(reason, entry)`; lenient mode (apply
+ * time) skips them and keeps loading, strict mode (settings-center save)
+ * collects every reason as an error so the user sees what to fix. Returns
+ * { agents, errors } with the canonical entry shape the runtime consumes.
+ */
+function normalizeAcpAgentEntries(raw, { warn = () => {}, strict = false } = {}) {
+  const agents = []
+  const errors = []
+  const seen = new Set()
+  for (const [index, entry] of (Array.isArray(raw) ? raw : []).entries()) {
+    const fail = reason => {
+      warn(reason, entry)
+      if (strict) errors.push(`acpAgents[${index}] ${reason}`)
+    }
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) { fail('entry must be an object'); continue }
+    const id = typeof entry.id === 'string' ? entry.id.trim() : ''
+    const command = typeof entry.command === 'string' ? entry.command.trim() : ''
+    if (!/^[a-z0-9-]{1,32}$/.test(id) || RESERVED_ACP_AGENT_IDS.has(id)) {
+      fail('id 必须匹配 /^[a-z0-9-]{1,32}$/ 且不得与 direct/antigravity/antigravity-acp 冲突')
+      continue
+    }
+    if (command === '') { fail(`"${id}" 的 command 不能为空`); continue }
+    if (seen.has(id)) { fail(`id "${id}" 重复`); continue }
+    const rawArgs = Array.isArray(entry.args) ? entry.args : []
+    const args = rawArgs.filter(arg => typeof arg === 'string' && arg.trim() !== '')
+    if (args.length !== rawArgs.length) fail(`"${id}" 的 args 含非字符串或空项，已剔除`)
+    const framing = entry.framing === 'lsp' || entry.framing === 'ndjson' ? entry.framing : undefined
+    if (framing === undefined && entry.framing !== undefined) fail(`"${id}" 的 framing "${entry.framing}" 未知，已回退运行时默认`)
+    const initialize = entry.initialize === 'required' || entry.initialize === 'best-effort' ? entry.initialize : undefined
+    if (initialize === undefined && entry.initialize !== undefined) fail(`"${id}" 的 initialize "${entry.initialize}" 未知，已回退运行时默认`)
+    const initializeTimeoutMs = Number.isInteger(entry.initializeTimeoutMs) && entry.initializeTimeoutMs > 0 ? entry.initializeTimeoutMs : undefined
+    const guidance = nonBlank(entry.guidance) ?? undefined
+    seen.add(id)
+    agents.push({
+      id,
+      label: nonBlank(entry.label) ?? id,
+      command,
+      args,
+      ...(framing !== undefined ? { framing } : {}),
+      ...(initialize !== undefined ? { initialize } : {}),
+      ...(initializeTimeoutMs !== undefined ? { initializeTimeoutMs } : {}),
+      ...(guidance !== undefined ? { guidance } : {}),
+    })
+  }
+  return { agents, errors }
 }
 
 /**
@@ -680,40 +729,10 @@ export async function apply(ctx, config) {
    * long-lived runtime, LLM provider `acp-<id>` and picker backend. Invalid
    * entries are dropped with a warning; defaults to none.
    */
-  const acpAgents = []
-  const acpAgentIds = new Set()
-  for (const entry of Array.isArray(config?.acpAgents) ? config.acpAgents : []) {
-    const drop = reason => ctx.logger?.warn?.(`dsh-agent-hub: dropping invalid acpAgents entry (${reason})`, entry)
-    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) { drop('entry must be an object'); continue }
-    const id = typeof entry.id === 'string' ? entry.id.trim() : ''
-    const command = typeof entry.command === 'string' ? entry.command.trim() : ''
-    if (!/^[a-z0-9-]{1,32}$/.test(id) || RESERVED_ACP_AGENT_IDS.has(id)) {
-      drop('id must match /^[a-z0-9-]{1,32}$/ and must not shadow direct/antigravity/antigravity-acp')
-      continue
-    }
-    if (command === '') { drop('command must be a non-empty string'); continue }
-    if (acpAgentIds.has(id)) { drop(`duplicate id "${id}"`); continue }
-    const rawArgs = Array.isArray(entry.args) ? entry.args : []
-    const args = rawArgs.filter(arg => typeof arg === 'string' && arg.trim() !== '')
-    if (args.length !== rawArgs.length) drop(`non-string or empty args entries for "${id}" were dropped`)
-    const framing = entry.framing === 'lsp' || entry.framing === 'ndjson' ? entry.framing : undefined
-    if (framing === undefined && entry.framing !== undefined) drop(`unknown framing "${entry.framing}" for "${id}"; using the runtime default`)
-    const initialize = entry.initialize === 'required' || entry.initialize === 'best-effort' ? entry.initialize : undefined
-    if (initialize === undefined && entry.initialize !== undefined) drop(`unknown initialize "${entry.initialize}" for "${id}"; using the runtime default`)
-    const initializeTimeoutMs = Number.isInteger(entry.initializeTimeoutMs) && entry.initializeTimeoutMs > 0 ? entry.initializeTimeoutMs : undefined
-    const guidance = nonBlank(entry.guidance) ?? undefined
-    acpAgentIds.add(id)
-    acpAgents.push({
-      id,
-      label: nonBlank(entry.label) ?? id,
-      command,
-      args,
-      ...(framing !== undefined ? { framing } : {}),
-      ...(initialize !== undefined ? { initialize } : {}),
-      ...(initializeTimeoutMs !== undefined ? { initializeTimeoutMs } : {}),
-      ...(guidance !== undefined ? { guidance } : {}),
-    })
-  }
+  const { agents: acpAgents } = normalizeAcpAgentEntries(config?.acpAgents, {
+    warn: reason => ctx.logger?.warn?.(`dsh-agent-hub: dropping invalid acpAgents entry (${reason})`),
+  })
+  const acpAgentIds = new Set(acpAgents.map(agent => agent.id))
 
   /**
    * UI preferences (composer AGY picker): per-backend model/effort/mode plus
@@ -1383,6 +1402,12 @@ export async function apply(ctx, config) {
       if (typeof patch.guidance !== 'string') return { error: 'guidance 必须是字符串' }
       value.guidance = patch.guidance
     }
+    if (patch.acpAgents !== undefined) {
+      if (!Array.isArray(patch.acpAgents)) return { error: 'acpAgents 必须是数组' }
+      const { agents, errors } = normalizeAcpAgentEntries(patch.acpAgents, { strict: true })
+      if (errors.length > 0) return { error: errors.join('；') }
+      value.acpAgents = agents
+    }
     if (Object.keys(value).length === 0) return { error: '没有可保存的字段' }
     return { value }
   }
@@ -1506,11 +1531,17 @@ export async function apply(ctx, config) {
         if (rejection !== undefined) { res.statusCode = rejection; res.end(); return }
         if (req.method === 'GET') {
           const editor = configEditorRef()
-          sendJson(res, 200, {
-            config: config && typeof config === 'object' ? config : {},
-            entryId: entryRef(),
-            canEdit: editor !== undefined,
-          })
+          try {
+            // 只送可序列化数据：entry 是带循环引用的 Cordis 对象，绝不能进
+            // JSON 响应（stringify 抛错会让请求挂死，前端永远「加载中」）。
+            const entry = entryRef()
+            sendJson(res, 200, {
+              config: config && typeof config === 'object' ? config : {},
+              canEdit: editor !== undefined && typeof editor.edit === 'function' && entry !== undefined,
+            })
+          } catch (error) {
+            sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) })
+          }
           return
         }
         if (req.method !== 'POST') { sendJson(res, 405, { error: 'GET/POST only' }); return }
@@ -1524,9 +1555,6 @@ export async function apply(ctx, config) {
             try { patch = JSON.parse(body) } catch { return sendJson(res, 400, { error: 'invalid json' }) }
             if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
               return sendJson(res, 400, { error: 'patch must be an object' })
-            }
-            if (patch.acpAgents !== undefined) {
-              return sendJson(res, 400, { error: 'acpAgents 结构复杂，请在 profile 的 cordis.patch.yml 中编辑' })
             }
             const sanitized = sanitizeSettingsPatch(patch)
             if (sanitized.error !== undefined) return sendJson(res, 400, { error: sanitized.error })
