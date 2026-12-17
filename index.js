@@ -111,6 +111,9 @@ function shippedScope() {
   const managed = process.env.DSH_INSTALL_DIR
   if (typeof managed === 'string' && managed !== '') candidates.push(dirname(managed))
   if (typeof process.resourcesPath === 'string' && process.resourcesPath !== '') {
+    /* DSH NEXT 桌面(dsh-desktop-next ≥ 2.0 / @deepseek-ai/dsh 0.3.0)把包作用域
+       直接放在 app.asar/node_modules;旧桌面版则在中间多一层 dsh 目录。 */
+    candidates.push(join(process.resourcesPath, 'app.asar', 'node_modules', '@deepseek-ai'))
     candidates.push(join(process.resourcesPath, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai'))
   }
   for (const scope of candidates) {
@@ -659,6 +662,13 @@ export async function apply(ctx, config) {
      * 会话是否由对应 agent 接管。默认开启；改 false 关闭。
      */
     bindSlashCommands: config?.bindSlashCommands !== false,
+    /**
+     * 启动预热（老「自动识别」）：true = 启动 2 秒后后台探测所有后端目录；
+     * false（默认，懒加载）= 只有显式动作才拉起 agy 进程（设置中心「立即嗅探」
+     * / 胶囊中键刷新 / 真正接管 / antigravity_* 工具调用）。懒加载同时避免
+     * Windows 上 agy 自身子进程弹出黑色控制台窗口的体验问题。
+     */
+    probeOnStart: config?.probeOnStart === true,
   }
   if (!Number.isInteger(settings.toolTimeoutMs) || settings.toolTimeoutMs < 1000) throw new Error('dsh-agent-hub: toolTimeoutMs must be an integer >= 1000')
   if (!Number.isInteger(settings.maxOutputChars) || settings.maxOutputChars < 1000) throw new Error('dsh-agent-hub: maxOutputChars must be an integer >= 1000')
@@ -824,6 +834,18 @@ export async function apply(ctx, config) {
   /** Cached `agy models` result for the UI picker & LLM provider (5 minute TTL). */
   let modelsCache = { at: 0, models: [] }
   let modelsInFlight = null
+  /**
+   * Tell the host LLM surface (and through it every client model directory,
+   * which refetches on forwarded llm/models-updated) that a provider's
+   * advertised catalog changed. Emitted only when the model id set actually
+   * differs, so a probe that returns the same list stays quiet.
+   */
+  const emitModelsUpdated = providerId => {
+    try {
+      if (typeof ctx.emit === 'function') ctx.emit('llm/models-updated', providerId)
+    } catch { /* best-effort */ }
+  }
+  const modelKeyOf = models => (Array.isArray(models) ? models.map(m => m?.id ?? '').join('\u0000') : '')
   async function getCachedModels(signal, options = {}) {
     if (options?.force !== true && Date.now() - modelsCache.at <= 5 * 60_000 && modelsCache.models.length > 0) {
       return modelsCache.models
@@ -833,7 +855,11 @@ export async function apply(ctx, config) {
       const closed = await runAgy({ executable: settings.cli, args: ['models'] }, { cwd: process.cwd(), signal })
       let models = parseModels(closed.stdout ?? '')
       if (models.length === 0) models = parseModels(closed.stderr ?? '')
-      if (models.length > 0) modelsCache = { at: Date.now(), models }
+      if (models.length > 0) {
+        const changed = modelKeyOf(models) !== modelKeyOf(modelsCache.models)
+        modelsCache = { at: Date.now(), models }
+        if (changed) emitModelsUpdated('antigravity')
+      }
       return modelsCache.models
     })().finally(() => { modelsInFlight = null })
     return await modelsInFlight
@@ -1230,6 +1256,8 @@ export async function apply(ctx, config) {
    */
   const agentCatalogCaches = new Map()
   const catalogInFlight = new Map()
+  const providerIdOfBackend = backendId =>
+    backendId === 'direct' ? 'antigravity' : backendId === 'antigravity-acp' ? 'antigravity-acp' : `acp-${backendId}`
   async function getAgentCatalog(backendId, options = {}) {
     const runtime = acpRuntimes.get(backendId)
     if (runtime === undefined) return { at: 0, catalog: null, error: `dsh-agent-hub: unknown acp backend "${backendId}"` }
@@ -1243,7 +1271,9 @@ export async function apply(ctx, config) {
       let cache
       try {
         const catalog = await runtime.probe(process.cwd())
+        const changed = modelKeyOf(catalog?.models) !== modelKeyOf(agentCatalogCaches.get(backendId)?.catalog?.models)
         cache = { at: Date.now(), catalog, error: '' }
+        if (changed) emitModelsUpdated(providerIdOfBackend(backendId))
       } catch (error) {
         cache = { at: Date.now(), catalog: null, error: error instanceof Error ? error.message : String(error) }
       }
@@ -1260,7 +1290,6 @@ export async function apply(ctx, config) {
    * seeded at boot (stale) and revalidated in the background — /agents
    * answers instantly and flags stale:true while probes catch up.
    */
-  const CATALOG_TTL_MS = 5 * 60_000
   const CATALOGS_FILE = join(settings.stateDir, 'agent-hub-catalogs.json')
   let catalogsTimer = null
   const persistCatalogsSoon = () => {
@@ -1288,12 +1317,75 @@ export async function apply(ctx, config) {
       }
     }
   } catch { /* fresh state */ }
-  // Background warm-up: probe every backend shortly after boot so the
-  // first capsule paint is complete even before any UI request arrives.
-  setTimeout(() => {
-    getCachedModels().then(() => persistCatalogsSoon(), () => {})
-    for (const id of acpRuntimes.keys()) getAgentCatalog(id).then(() => persistCatalogsSoon(), () => {})
-  }, 2_000)
+  // Lazy by default (probeOnStart: false): catalog probes spawn real agy
+  // processes, and on Windows agy's own child processes can flash black
+  // console windows — so the hub only probes on explicit user actions (the
+  // settings center's 「立即嗅探」, the capsule's middle-click refresh, an
+  // actual takeover, or an antigravity_* tool call). The disk-seeded caches
+  // above keep the capsule painting from the last known catalogs. Set
+  // probeOnStart: true in the row config to restore the old boot warm-up.
+  if (settings.probeOnStart === true) {
+    setTimeout(() => {
+      getCachedModels().then(() => persistCatalogsSoon(), () => {})
+      for (const id of acpRuntimes.keys()) getAgentCatalog(id).then(() => persistCatalogsSoon(), () => {})
+    }, 2_000)
+  }
+
+  /** This row's Loader entry (config-editor target); undefined outside a profile application. */
+  const entryRef = () => {
+    try { return ctx.fiber?.entry } catch { return undefined }
+  }
+  /** The config editor service when this profile provides one. */
+  const configEditorRef = () => {
+    try {
+      return typeof ctx.get === 'function' ? (ctx.get('configEditor') ?? undefined) : undefined
+    } catch { return undefined }
+  }
+  /**
+   * Whitelist + validate a settings-center patch against the same rules
+   * apply() enforces, so a saved value can never fail the row on restart.
+   */
+  const sanitizeSettingsPatch = patch => {
+    const value = {}
+    if (patch.cli !== undefined) {
+      const cli = typeof patch.cli === 'string' ? patch.cli.trim() : ''
+      if (cli === '') return { error: 'cli 不能为空' }
+      value.cli = cli
+    }
+    if (patch.printTimeout !== undefined) {
+      const timeout = typeof patch.printTimeout === 'string' ? patch.printTimeout.trim() : ''
+      if (timeout === '') return { error: 'printTimeout 不能为空（Go duration 语法，如 1h）' }
+      value.printTimeout = timeout
+    }
+    if (patch.toolTimeoutMs !== undefined) {
+      const ms = Number(patch.toolTimeoutMs)
+      if (!Number.isInteger(ms) || ms < 1000) return { error: 'toolTimeoutMs 必须是 >= 1000 的整数' }
+      value.toolTimeoutMs = ms
+    }
+    if (patch.maxOutputChars !== undefined) {
+      const chars = Number(patch.maxOutputChars)
+      if (!Number.isInteger(chars) || chars < 1000) return { error: 'maxOutputChars 必须是 >= 1000 的整数' }
+      value.maxOutputChars = chars
+    }
+    if (patch.permissions !== undefined) {
+      if (patch.permissions !== 'ask' && patch.permissions !== 'skip') return { error: 'permissions 只能是 ask 或 skip' }
+      value.permissions = patch.permissions
+    }
+    if (patch.bindSlashCommands !== undefined) {
+      if (typeof patch.bindSlashCommands !== 'boolean') return { error: 'bindSlashCommands 必须是布尔值' }
+      value.bindSlashCommands = patch.bindSlashCommands
+    }
+    if (patch.probeOnStart !== undefined) {
+      if (typeof patch.probeOnStart !== 'boolean') return { error: 'probeOnStart 必须是布尔值' }
+      value.probeOnStart = patch.probeOnStart
+    }
+    if (patch.guidance !== undefined) {
+      if (typeof patch.guidance !== 'string') return { error: 'guidance 必须是字符串' }
+      value.guidance = patch.guidance
+    }
+    if (Object.keys(value).length === 0) return { error: '没有可保存的字段' }
+    return { value }
+  }
 
   /**
    * Web routes mount through ctx.inject: ctx.get(name) is strict — it
@@ -1398,6 +1490,64 @@ export async function apply(ctx, config) {
         })
       },
     }), 'dsh-agent-hub: POST /agent-hub/prefs')
+    /**
+     * Settings-center facade over this row's own configuration. GET returns
+     * the composed config plus editability; POST applies a sanitized patch
+     * through the config editor. An ordinary-field edit restarts this plugin
+     * so apply() rebuilds with the new values — the client half treats a
+     * dropped connection after the POST as "saved, reloading" and re-reads
+     * both routes once the plugin is back.
+     */
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/agent-hub/settings',
+      handler: (req, res) => {
+        const rejection = guard(req)
+        if (rejection !== undefined) { res.statusCode = rejection; res.end(); return }
+        if (req.method === 'GET') {
+          const editor = configEditorRef()
+          sendJson(res, 200, {
+            config: config && typeof config === 'object' ? config : {},
+            entryId: entryRef(),
+            canEdit: editor !== undefined,
+          })
+          return
+        }
+        if (req.method !== 'POST') { sendJson(res, 405, { error: 'GET/POST only' }); return }
+        let body = ''
+        req.setEncoding('utf8')
+        req.on('data', chunk => { body += chunk })
+        req.on('error', () => sendJson(res, 400, { error: 'read failed' }))
+        req.on('end', () => {
+          ;(async () => {
+            let patch = null
+            try { patch = JSON.parse(body) } catch { return sendJson(res, 400, { error: 'invalid json' }) }
+            if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
+              return sendJson(res, 400, { error: 'patch must be an object' })
+            }
+            if (patch.acpAgents !== undefined) {
+              return sendJson(res, 400, { error: 'acpAgents 结构复杂，请在 profile 的 cordis.patch.yml 中编辑' })
+            }
+            const sanitized = sanitizeSettingsPatch(patch)
+            if (sanitized.error !== undefined) return sendJson(res, 400, { error: sanitized.error })
+            const editor = configEditorRef()
+            const entryId = entryRef()
+            if (editor === undefined || typeof editor.edit !== 'function' || entryId === undefined) {
+              return sendJson(res, 501, { error: 'configEditor unavailable in this host' })
+            }
+            try {
+              const updated = await editor.edit(entryId, current => ({
+                ...(current && typeof current === 'object' && !Array.isArray(current) ? current : {}),
+                ...sanitized.value,
+              }))
+              sendJson(res, 200, { config: updated, restarting: true })
+            } catch (error) {
+              sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) })
+            }
+          })().catch(error => sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) }))
+        })
+      },
+    }), 'dsh-agent-hub: GET/POST /agent-hub/settings')
     ctx.effect(() => webServer.register({
       kind: 'exact',
       path: '/agent-hub/agents',
@@ -1423,17 +1573,12 @@ export async function apply(ctx, config) {
           persistCatalogsSoon()
         }
         // Stale-while-revalidate: answer immediately from the last known
-        // catalogs (disk-seeded at boot); refresh anything older than the
-        // TTL in the background and flag stale:true so the client re-polls.
+        // catalogs (disk-seeded at boot). Lazy probing: this route never
+        // spawns agy — explicit refresh=1 above is the one synchronous probe
+        // path here, so stale stays false and the client does not re-poll.
         const directModels = modelsCache.models
         const acpCatalogs = acpBackendIds.map(id => agentCatalogCaches.get(id) ?? { at: 0, catalog: null, error: '' })
         const [agyCatalog, ...agentCatalogs] = acpCatalogs
-        const catalogsFresh = directModels.length > 0
-          && acpCatalogs.every(cache => cache?.catalog !== null && cache.at > 0 && Date.now() - cache.at <= CATALOG_TTL_MS)
-        if (!catalogsFresh) {
-          getCachedModels().then(() => persistCatalogsSoon(), () => {})
-          for (const id of acpBackendIds) getAgentCatalog(id).then(() => persistCatalogsSoon(), () => {})
-        }
         const agyDirectModels = directModels.map(m => ({ id: m.id, label: m.label }))
         const agyDirectModes = [...AGY_MODES].map(id => ({ id, label: id }))
         const agyAcpModels = agyCatalog.catalog?.models ?? []
@@ -1465,7 +1610,9 @@ export async function apply(ctx, config) {
                 id: 'direct',
                 provider: 'antigravity',
                 available: agyDirectAvailable,
-                error: agyDirectAvailable ? '' : 'agy CLI 未返回模型',
+                error: agyDirectAvailable
+                  ? ''
+                  : (modelsCache.at === 0 ? '尚未探测：设置中心「立即嗅探」或中键点击胶囊' : 'agy CLI 未返回模型'),
                 models: agyDirectModels,
                 modes: agyDirectModes,
               },
@@ -1557,7 +1704,7 @@ export async function apply(ctx, config) {
           prefs,
           agentInfo: acpRuntimes.get('antigravity-acp')?.agentInfo ?? null,
           permissions: settings.permissions,
-          stale: !catalogsFresh,
+          stale: false,
         })
       },
     }), 'dsh-agent-hub: GET /agent-hub/agents')
@@ -1656,6 +1803,11 @@ export async function apply(ctx, config) {
               ...(mode !== '' ? { mode } : {}),
             })
             persistPrefsSoon()
+            // A takeover is an explicit user action, so make sure the target
+            // backend's catalog exists (fire-and-forget): the right-side
+            // model selector refills via llm/models-updated without a reload.
+            if (backend === 'direct') getCachedModels().catch(() => {})
+            else getAgentCatalog(backend).catch(() => {})
             // Keep the live ACP session's config in sync when one exists.
             const runtime = backend === 'direct' ? undefined : acpRuntimes.get(backend)
             if (runtime !== undefined && sessionId !== '') {
@@ -2889,8 +3041,13 @@ export async function apply(ctx, config) {
         return { id: provider, name: 'Antigravity (agy)' }
       }
       async listModels(provider) {
+        // Cache-only by design: the host pulls catalogs on every model
+        // directory refresh, and probing here would spawn an agy process each
+        // time the 5-minute TTL lapses (the old auto-detection churn).
+        // Explicit user actions populate the cache; llm/models-updated then
+        // makes every directory refetch.
         try {
-          const models = await getCachedModels()
+          const models = modelsCache.models
           return models.map(m => ({
             provider,
             id: m.id,
@@ -2902,10 +3059,8 @@ export async function apply(ctx, config) {
         }
       }
       async resolveModel(provider, model, signal) {
-        let cached = modelsCache.models.find(m => m.id === model)
-        if (cached === undefined && modelsCache.models.length === 0) {
-          try { cached = (await getCachedModels(signal)).find(m => m.id === model) } catch { /* ignore */ }
-        }
+        // Cache-only: never probe on the request path (see listModels).
+        const cached = modelsCache.models.find(m => m.id === model)
         return {
           provider,
           id: model,
@@ -3132,8 +3287,12 @@ export async function apply(ctx, config) {
         return { id: providerId, name: providerLabel }
       }
       async listModels(provider) {
+        // Cache-only: probing here would spawn the backend process on every
+        // host catalog refresh. The settings center's 「立即嗅探」, the
+        // capsule's middle-click refresh, and an actual takeover populate
+        // the cache; llm/models-updated then refills the selectors.
         try {
-          const { catalog } = await getAgentCatalog(backendId)
+          const catalog = agentCatalogCaches.get(backendId)?.catalog ?? null
           const models = catalog?.models ?? []
           const inputModalities = modalitiesFor()
           if (models.length > 0) {
@@ -3162,13 +3321,8 @@ export async function apply(ctx, config) {
       }
       async resolveModel(provider, model, signal) {
         const wanted = nonBlank(model)
-        let models = agentCatalogCaches.get(backendId)?.catalog?.models ?? []
-        if (models.length === 0) {
-          try {
-            const { catalog } = await getAgentCatalog(backendId)
-            models = catalog?.models ?? []
-          } catch { /* ignore */ }
-        }
+        // Cache-only: never probe on the request path (see listModels).
+        const models = agentCatalogCaches.get(backendId)?.catalog?.models ?? []
         const inputModalities = modalitiesFor()
         if (wanted !== undefined) {
           const cached = models.find(m => m.id === wanted)
