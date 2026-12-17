@@ -722,10 +722,18 @@
 
       const renderPopover = () => {
         const rect = groupRef.current?.getBoundingClientRect()
+        // 弹层宽度与下方 CSS 一致（agents 216 / slim 272 / 富内容桌面 324、
+        // 手机 ≤480px 时 288px），左边缘跟随胶囊但夹在视口内，窄屏不溢出。
+        const vw = window.innerWidth ?? 0
+        const kind = popover?.kind
+        const menuWidth = kind === 'agents'
+          ? 216
+          : (kind === 'running' || kind === 'offline')
+            ? 272
+            : (vw > 0 && vw <= 480 ? 288 : 324)
         const style = {
           position: 'fixed',
-          // 左边缘跟随胶囊，但夹在视口内：324px 宽 + 8px 边距，窄屏不溢出。
-          left: `${Math.max(8, Math.min(rect?.left ?? 0, (window.innerWidth ?? 0) - 336))}px`,
+          left: `${Math.max(8, Math.min(rect?.left ?? 0, vw - menuWidth - 8))}px`,
           bottom: `${(window.innerHeight ?? 0) - (rect?.top ?? 0) + 8}px`,
           zIndex: 90,
         }
@@ -1146,6 +1154,325 @@
     }
 
     /* ------------------------------------------------------------------ */
+    /* 设置中心：Agent Hub 一级分区                                          */
+    /* 注册 settings.section（导航账本）+ settings.section.icon（分区图标）。 */
+    /* 设置中心只在可调用 settings/describe 的 peer（owner）开放，远程只读     */
+    /* 分享者看不到入口，与宿主设置外壳的访问控制一致。                       */
+    /* ------------------------------------------------------------------ */
+
+    function AgentHubSettingsIcon(props) {
+      const size = typeof props?.size === 'number' && props.size > 0 ? props.size : 18
+      return h('svg', {
+        width: size,
+        height: size,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.7,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+      },
+        h('circle', { cx: 12, cy: 12, r: 3.1 }),
+        h('circle', { cx: 4.6, cy: 5.4, r: 1.7 }),
+        h('circle', { cx: 19.4, cy: 5.4, r: 1.7 }),
+        h('circle', { cx: 4.6, cy: 18.6, r: 1.7 }),
+        h('circle', { cx: 19.4, cy: 18.6, r: 1.7 }),
+        h('path', { d: 'M6.1 6.5L9.9 10M17.9 6.5L14.1 10M6.1 17.5L9.9 14M17.9 17.5L14.1 14' }),
+      )
+    }
+
+    function AgentHubSettingsSection() {
+      const [backends, setBackends] = useState(null)
+      const [prefsData, setPrefsData] = useState(null)
+      const [draft, setDraft] = useState(null)
+      const [canEdit, setCanEdit] = useState(false)
+      const [probing, setProbing] = useState(false)
+      const [saving, setSaving] = useState(false)
+      const [notice, setNotice] = useState('')
+      const [error, setError] = useState('')
+      const reloadTimerRef = useRef(null)
+
+      const loadAgents = async (force) => {
+        try {
+          const next = await getJson('/agent-hub/agents' + (force ? '?refresh=1' : ''))
+          setBackends(Array.isArray(next?.backends) ? next.backends : null)
+          setPrefsData(next?.prefs && typeof next.prefs === 'object' ? next.prefs : null)
+          setError('')
+        } catch (e) {
+          setError(e instanceof Error ? e.message : String(e))
+        }
+      }
+      const loadSettings = async () => {
+        try {
+          const next = await getJson('/agent-hub/settings')
+          const config = next?.config && typeof next.config === 'object' && !Array.isArray(next.config) ? next.config : {}
+          setDraft({ ...config })
+          setCanEdit(next?.canEdit === true)
+          setError('')
+        } catch (e) {
+          setError(e instanceof Error ? e.message : String(e))
+        }
+      }
+      useEffect(() => {
+        loadAgents(false)
+        loadSettings()
+        return () => {
+          if (reloadTimerRef.current !== null) {
+            clearTimeout(reloadTimerRef.current)
+            reloadTimerRef.current = null
+          }
+        }
+      }, [])
+
+      const sniff = async () => {
+        if (probing) return
+        setProbing(true)
+        setNotice('')
+        try {
+          await loadAgents(true)
+          setNotice('嗅探完成：各后端目录已刷新')
+        } finally {
+          setProbing(false)
+        }
+      }
+      const setDefaultBackend = async backendId => {
+        try {
+          await postJson('/agent-hub/prefs', { backend: backendId })
+          setPrefsData(prev => ({ ...(prev ?? {}), backend: backendId }))
+          setNotice('默认接管已设为 ' + backendId)
+        } catch (e) {
+          setError(e instanceof Error ? e.message : String(e))
+        }
+      }
+      const setField = (key, value) => setDraft(prev => ({ ...(prev ?? {}), [key]: value }))
+      const save = async () => {
+        if (saving || draft === null) return
+        setSaving(true)
+        setNotice('')
+        setError('')
+        // 空值字段不提交（行配置未写 = 用插件默认值），避免「只想切个开关
+        // 却被其他空输入卡住」；非空但非法的值照常提交，由宿主校验报错。
+        const patch = {
+          permissions: draft.permissions === 'ask' ? 'ask' : 'skip',
+          bindSlashCommands: draft.bindSlashCommands === true,
+          probeOnStart: draft.probeOnStart === true,
+          guidance: typeof draft.guidance === 'string' ? draft.guidance : '',
+        }
+        const cli = String(draft.cli ?? '').trim()
+        if (cli !== '') patch.cli = cli
+        const printTimeout = String(draft.printTimeout ?? '').trim()
+        if (printTimeout !== '') patch.printTimeout = printTimeout
+        for (const key of ['toolTimeoutMs', 'maxOutputChars']) {
+          const raw = String(draft[key] ?? '').trim()
+          if (raw !== '') patch[key] = Number(raw)
+        }
+        let saved = false
+        let message = ''
+        try {
+          const response = await fetch('/agent-hub/settings', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(patch),
+          })
+          const data = await response.json().catch(() => ({}))
+          if (response.ok) saved = true
+          else message = String(data?.error ?? 'HTTP ' + String(response.status))
+        } catch {
+          // 连接被掐断通常是 configEditor 触发插件重载 —— 视为已保存，稍后回读确认。
+          saved = true
+        }
+        setSaving(false)
+        if (!saved) {
+          setError(message || '保存失败')
+          return
+        }
+        setNotice('已保存，插件重载中…')
+        if (reloadTimerRef.current !== null) clearTimeout(reloadTimerRef.current)
+        reloadTimerRef.current = setTimeout(() => {
+          reloadTimerRef.current = null
+          loadAgents(false)
+          loadSettings().then(() => setNotice('已保存并生效'))
+        }, 3000)
+      }
+
+      const backendLabel = backend => {
+        if (backend?.id === 'direct') return 'Antigravity 直连（agy -p 每轮一进程）'
+        if (backend?.id === 'antigravity-acp') return 'Antigravity（ACP 常驻进程）'
+        return String(backend?.label ?? backend?.id ?? '')
+      }
+      const backendState = backend => {
+        if (backend?.available === true) return { cls: 'ok', text: '可用' }
+        if (String(backend?.error ?? '').includes('尚未探测')) return { cls: 'unknown', text: '未探测' }
+        return { cls: 'bad', text: '不可用' }
+      }
+      const defaultBackend = String(prefsData?.backend ?? 'antigravity-acp')
+
+      return h('div', { className: 'ahub-set' },
+        h('div', { className: 'ahub-set-card' },
+          h('div', { className: 'ahub-set-head' },
+            h('div', { className: 'ahub-set-title' }, '接管后端'),
+            h('button', {
+              className: 'ahub-set-btn' + (probing ? ' is-busy' : ''),
+              onClick: sniff,
+              disabled: probing,
+            }, probing ? '嗅探中…' : '⟳ 立即嗅探'),
+          ),
+          h('div', { className: 'ahub-set-hint' },
+            '懒加载模式：仅在你主动嗅探、切换接管者或调用 antigravity_* 工具时才拉起 agy 进程。'),
+          backends === null
+            ? h('div', { className: 'ahub-set-hint' }, '加载中…')
+            : backends.map(backend => {
+                const state = backendState(backend)
+                const modelCount = Array.isArray(backend?.models) ? backend.models.length : 0
+                return h('div', { className: 'ahub-set-row', key: String(backend?.id ?? Math.random()) },
+                  h('span', { className: 'ahub-set-dot ' + state.cls }),
+                  h('div', { className: 'ahub-set-main' },
+                    h('div', { className: 'ahub-set-label' }, backendLabel(backend)),
+                    h('div', { className: 'ahub-set-sub' },
+                      String(backend?.error ?? '') !== '' ? String(backend.error) : '模型 ' + modelCount + ' 个'),
+                  ),
+                  h('span', { className: 'ahub-set-state ' + state.cls }, state.text),
+                )
+              }),
+        ),
+        h('div', { className: 'ahub-set-card' },
+          h('div', { className: 'ahub-set-title' }, '默认接管'),
+          h('div', { className: 'ahub-set-hint' },
+            '外部 Agent 接管的默认后端；DSH 原生接管在 composer 大胶囊里按会话选择，不在此列。'),
+          backends === null
+            ? null
+            : h('div', { className: 'ahub-set-row' },
+                h('select', {
+                  className: 'ahub-set-input',
+                  value: defaultBackend,
+                  onChange: e => setDefaultBackend(e.target.value),
+                }, backends
+                  .filter(backend => backend?.id !== 'native')
+                  .map(backend => h('option', { value: String(backend.id), key: String(backend.id) }, backendLabel(backend)))),
+              ),
+        ),
+        h('div', { className: 'ahub-set-card' },
+          h('div', { className: 'ahub-set-title' }, '运行偏好'),
+          !canEdit && draft !== null
+            ? h('div', { className: 'ahub-set-hint' }, '当前宿主未提供配置编辑器（configEditor），请在 profile 的 cordis.patch.yml 中手动修改。')
+            : null,
+          draft === null
+            ? h('div', { className: 'ahub-set-hint' }, '加载中…')
+            : h(React.Fragment, null,
+                h('div', { className: 'ahub-set-row' },
+                  h('div', { className: 'ahub-set-main' },
+                    h('div', { className: 'ahub-set-label' }, '权限模式'),
+                    h('div', { className: 'ahub-set-sub' }, 'skip = 外部工具调用全放行；ask = 每次调用走 DSH 审批卡')),
+                  h('select', {
+                    className: 'ahub-set-input ahub-set-narrow',
+                    value: draft.permissions === 'ask' ? 'ask' : 'skip',
+                    onChange: e => setField('permissions', e.target.value),
+                    disabled: !canEdit,
+                  },
+                    h('option', { value: 'skip' }, 'skip（全放行）'),
+                    h('option', { value: 'ask' }, 'ask（审批卡）')),
+                ),
+                h('label', { className: 'ahub-set-row ahub-set-check' },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: draft.probeOnStart === true,
+                    onChange: e => setField('probeOnStart', e.target.checked),
+                    disabled: !canEdit,
+                  }),
+                  h('div', { className: 'ahub-set-main' },
+                    h('div', { className: 'ahub-set-label' }, '启动预热（老自动识别）'),
+                    h('div', { className: 'ahub-set-sub' }, '开启后 DSH 启动 2 秒即后台探测全部后端；默认关闭（懒加载）')),
+                ),
+                h('label', { className: 'ahub-set-row ahub-set-check' },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: draft.bindSlashCommands !== false,
+                    onChange: e => setField('bindSlashCommands', e.target.checked),
+                    disabled: !canEdit,
+                  }),
+                  h('div', { className: 'ahub-set-main' },
+                    h('div', { className: 'ahub-set-label' }, '外部斜杠命令绑定为原生命令'),
+                    h('div', { className: 'ahub-set-sub' }, 'available_commands_update 采集到的命令自动注册（自动补全 + 描述）')),
+                ),
+                h('div', { className: 'ahub-set-row' },
+                  h('div', { className: 'ahub-set-main' },
+                    h('div', { className: 'ahub-set-label' }, 'agy 可执行文件'),
+                    h('div', { className: 'ahub-set-sub' }, '可写绝对路径；改动保存后插件重载生效')),
+                  h('input', {
+                    className: 'ahub-set-input',
+                    value: String(draft.cli ?? ''),
+                    onChange: e => setField('cli', e.target.value),
+                    placeholder: 'agy',
+                    disabled: !canEdit,
+                  }),
+                ),
+                h('div', { className: 'ahub-set-row' },
+                  h('div', { className: 'ahub-set-main' },
+                    h('div', { className: 'ahub-set-label' }, '直连单轮超时'),
+                    h('div', { className: 'ahub-set-sub' }, 'Go duration 语法，如 1h / 30m')),
+                  h('input', {
+                    className: 'ahub-set-input ahub-set-narrow',
+                    value: String(draft.printTimeout ?? ''),
+                    onChange: e => setField('printTimeout', e.target.value),
+                    placeholder: '1h',
+                    disabled: !canEdit,
+                  }),
+                ),
+                h('div', { className: 'ahub-set-row' },
+                  h('div', { className: 'ahub-set-main' },
+                    h('div', { className: 'ahub-set-label' }, '工具调用超时（毫秒）'),
+                    h('div', { className: 'ahub-set-sub' }, 'DSH 侧等待单次工具返回的上限，>= 1000')),
+                  h('input', {
+                    className: 'ahub-set-input ahub-set-narrow',
+                    type: 'number',
+                    value: String(draft.toolTimeoutMs ?? ''),
+                    onChange: e => setField('toolTimeoutMs', e.target.value),
+                    disabled: !canEdit,
+                  }),
+                ),
+                h('div', { className: 'ahub-set-row' },
+                  h('div', { className: 'ahub-set-main' },
+                    h('div', { className: 'ahub-set-label' }, '回复截断上限（字符）'),
+                    h('div', { className: 'ahub-set-sub' }, '超出转存摘要，>= 1000')),
+                  h('input', {
+                    className: 'ahub-set-input ahub-set-narrow',
+                    type: 'number',
+                    value: String(draft.maxOutputChars ?? ''),
+                    onChange: e => setField('maxOutputChars', e.target.value),
+                    disabled: !canEdit,
+                  }),
+                ),
+                h('div', { className: 'ahub-set-col' },
+                  h('div', { className: 'ahub-set-label' }, '提示词引导（guidance）'),
+                  h('div', { className: 'ahub-set-sub' }, '注入每个新建外部会话的首个 prompt；留空 = 不注入'),
+                  h('textarea', {
+                    className: 'ahub-set-input ahub-set-area',
+                    rows: 3,
+                    value: String(draft.guidance ?? ''),
+                    onChange: e => setField('guidance', e.target.value),
+                    placeholder: '例如：始终用中文回复；改动前先给出计划。',
+                    disabled: !canEdit,
+                  }),
+                ),
+                canEdit
+                  ? h('div', { className: 'ahub-set-actions' },
+                      h('button', {
+                        className: 'ahub-set-btn ahub-set-primary' + (saving ? ' is-busy' : ''),
+                        onClick: save,
+                        disabled: saving,
+                      }, saving ? '保存中…' : '保存（插件自动重载）'))
+                  : null,
+                h('div', { className: 'ahub-set-hint' },
+                  'acpAgents（额外 ACP Agent，如 Copilot）结构复杂，请在 profile 的 cordis.patch.yml 中编辑。'),
+              ),
+        ),
+        error !== '' ? h('div', { className: 'ahub-set-error' }, error) : null,
+        notice !== '' ? h('div', { className: 'ahub-set-notice' }, notice) : null,
+      )
+    }
+
+    /* ------------------------------------------------------------------ */
     /* antigravity 工具卡的实时进度视图（保留原能力，路由换到 /agent-hub）      */
     /* ------------------------------------------------------------------ */
 
@@ -1260,14 +1587,19 @@
       '.ahub-caret { width: 8px; height: 8px; flex: none; color: var(--dsw-alias-label-tertiary); }',
       /* ---- 弹层（popover 用 bg-overlay） ---- */
       '.ahub-menu { width: 324px; max-width: calc(100vw - 16px); max-height: 56vh; overflow: auto; padding: 8px;',
-      /* 简单弹层（运行中与不可用确认 / DSH 原生详情）内容少，用窄版宽度，
-         避免手机上出现大片空白；富内容详情保持 324px。 */
-      '.ahub-menu-slim { width: 272px; }',
-      /* 接管者列表是纯选择器，行内长标签省略号截断，手机上更轻巧。 */
-      '.ahub-menu-agents { width: 216px; }',
       '  background: var(--dsw-alias-bg-overlay, var(--dsw-alias-bg-base)); color: var(--dsw-alias-label-primary);',
       '  border: 1px solid var(--dsw-alias-border-l1); border-radius: 10px;',
       '  box-shadow: 0 8px 24px rgba(0,0,0,0.22); font-size: 12px; }',
+      /* 手机 / 窄视口：任何弹层都不得占满屏宽。注意本查询必须排在 slim /
+         agents 变体之前，变体宽度才能继续覆盖基类。 */
+      '@media (max-width: 480px) {',
+      '  .ahub-menu { width: min(288px, calc(100vw - 24px)); }',
+      '}',
+      /* 简单弹层（运行中与不可用确认 / DSH 原生详情）内容少，用窄版宽度，
+         避免手机上出现大片空白；富内容详情桌面 324px、手机 288px。 */
+      '.ahub-menu-slim { width: min(272px, calc(100vw - 24px)); }',
+      /* 接管者列表是纯选择器，行内长标签省略号截断，手机上更轻巧。 */
+      '.ahub-menu-agents { width: min(216px, calc(100vw - 24px)); }',
       '.ahub-menu-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 4px 6px; }',
       '.ahub-menu-title { font-weight: 600; font-size: 12px; color: var(--dsw-alias-label-primary); }',
       '.ahub-status-tag { font-size: 10px; padding: 1px 7px; border-radius: 9px;',
@@ -1388,6 +1720,47 @@
          (logo 与标题同行),删除本段即可。 */
       '[class$="_fishHitbox"] { width: 100%; justify-content: center; }',
       '[class$="_fishHitbox"] > svg { width: 44px; height: auto; }',
+      /* ---- 设置中心 Agent Hub 分区 ---- */
+      '.ahub-set { display: flex; flex-direction: column; gap: 14px; padding: 4px 2px 24px; }',
+      '.ahub-set-card { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border-radius: 12px;',
+      '  border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1, transparent); }',
+      '.ahub-set-head { display: flex; align-items: center; gap: 10px; }',
+      '.ahub-set-title { flex: 1; font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-primary); }',
+      '.ahub-set-row { display: flex; align-items: center; gap: 10px; min-height: 32px; }',
+      '.ahub-set-row + .ahub-set-row { border-top: 1px solid var(--dsw-alias-border-l1); padding-top: 10px; }',
+      '.ahub-set-main { flex: 1; min-width: 0; }',
+      '.ahub-set-label { font-size: 12px; color: var(--dsw-alias-label-primary); }',
+      '.ahub-set-sub { font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-tertiary); margin-top: 1px;',
+      '  word-break: break-word; }',
+      '.ahub-set-hint { font-size: 11px; line-height: 17px; color: var(--dsw-alias-label-tertiary); }',
+      '.ahub-set-input { font-size: 12px; color: var(--dsw-alias-label-primary); padding: 5px 8px; border-radius: 8px;',
+      '  border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-2, transparent);',
+      '  max-width: 320px; width: 100%; box-sizing: border-box; }',
+      '.ahub-set-input:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 0; }',
+      '.ahub-set-input:disabled { opacity: 0.55; }',
+      '.ahub-set-narrow { max-width: 160px; flex: none; }',
+      '.ahub-set-area { resize: vertical; min-height: 64px; font-family: inherit; }',
+      '.ahub-set-col { display: flex; flex-direction: column; gap: 4px; align-items: stretch; }',
+      '.ahub-set-check { cursor: pointer; align-items: flex-start; }',
+      '.ahub-set-check input { margin-top: 3px; flex: none; accent-color: var(--dsw-alias-brand-primary); }',
+      '.ahub-set-actions { display: flex; justify-content: flex-end; gap: 8px; }',
+      '.ahub-set-btn { font-size: 12px; color: var(--dsw-alias-label-primary); padding: 5px 12px; border-radius: 8px;',
+      '  border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-2, transparent);',
+      '  cursor: pointer; flex: none; }',
+      '.ahub-set-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }',
+      '.ahub-set-btn:disabled { opacity: 0.55; cursor: default; }',
+      '.ahub-set-primary { background: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary);',
+      '  color: var(--dsw-alias-label-on-brand, #fff); }',
+      '.ahub-set-btn.is-busy { opacity: 0.7; }',
+      '.ahub-set-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }',
+      '.ahub-set-dot.ok { background: var(--dsw-alias-state-success-primary, #34a853); }',
+      '.ahub-set-dot.bad { background: var(--dsw-alias-state-error-primary); }',
+      '.ahub-set-dot.unknown { background: var(--dsw-alias-label-tertiary); }',
+      '.ahub-set-state { font-size: 11px; color: var(--dsw-alias-label-tertiary); flex: none; }',
+      '.ahub-set-state.ok { color: var(--dsw-alias-state-success-primary, #34a853); }',
+      '.ahub-set-state.bad { color: var(--dsw-alias-state-error-primary); }',
+      '.ahub-set-error { font-size: 12px; color: var(--dsw-alias-state-error-primary); }',
+      '.ahub-set-notice { font-size: 12px; color: var(--dsw-alias-state-success-primary, #34a853); }',
     ].join('\n')
 
     return {
@@ -1451,6 +1824,18 @@
           order: 5,
           label: 'Agent',
         }, AgentHubPicker))
+        // 设置中心一级分区（导航账本）+ 匹配 id 的分区图标；同一 id 也会让
+        // 「插件」页的本 bundle 行显示这张设置卡。
+        ctx.slots.inject('settings.section', () => ctx.slots.register({
+          name: 'settings.section',
+          id: 'agent-hub',
+          order: 500,
+          label: 'Agent Hub',
+        }, AgentHubSettingsSection))
+        ctx.slots.inject('settings.section.icon', () => ctx.slots.register({
+          name: 'settings.section.icon',
+          id: 'agent-hub',
+        }, AgentHubSettingsIcon))
       },
     }
   },

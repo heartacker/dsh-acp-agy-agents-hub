@@ -129,6 +129,7 @@ dsh plugin add dsh-acp-agy-agents-hub
     maxOutputChars: 100000  # 回复文本截断上限
     permissions: skip       # ask = 外部工具调用走 DSH 审批卡；skip = 全放行
     bindSlashCommands: true # 外部 agent 斜杠命令绑定为 DSH 原生命令（默认开）
+    probeOnStart: false     # true = 启动 2 秒后后台探测全部后端（老自动识别）；默认懒加载
     guidance: ''            # 提示词引导：注入每个新建外部会话的首个 prompt
     acpAgents:              # 额外 ACP stdio agent（每项一个常驻运行时 + provider）
       - id: copilot
@@ -139,6 +140,16 @@ dsh plugin add dsh-acp-agy-agents-hub
         initialize: best-effort  # initialize 失败不让该后端整体不可用
         # guidance: '...'        # 覆盖全局 guidance
 ```
+
+## 设置中心：Agent Hub 分区
+
+DSH 设置面板新增一级分区 **Agent Hub**（同时出现在「插件」页的本 bundle 行上）：
+
+- **接管后端**：各后端可用状态 + 模型数 + **⟳ 立即嗅探**（等价胶囊中键刷新，主动拉起 agy 探测目录并写盘）；
+- **默认接管**：新会话外部 Agent 的默认后端（direct / antigravity-acp / acp-*）；
+- **运行偏好**：权限模式（skip/ask）、启动预热开关、斜杠命令绑定、agy 可执行文件、超时与截断上限、guidance —— 保存即写回 profile 行配置（configEditor），插件自动重载生效。
+
+目录探测是**懒加载**的（`probeOnStart: false` 默认）：只有主动嗅探、切换接管者或调用 antigravity_* 工具时才拉起 agy 进程；探测结果变化会发布 `llm/models-updated`，右侧模型选择器自动补全，无需重启。这样也顺带避免 Windows 上 agy 自身子进程弹出黑色控制台窗口的骚扰。
 
 ## 斜杠命令
 

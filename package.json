@@ -1,6 +1,6 @@
 {
   "name": "dsh-acp-agy-agents-hub",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "description": "Unified agent bridge for DeepSeek Harness: Google Antigravity via direct CLI and ACP (agy acp --stdio), extra ACP agents (e.g. GitHub Copilot CLI), plus the composer agent selector.",
   "license": "MIT",
@@ -11,6 +11,9 @@
   },
   "homepage": "https://github.com/heartacker/dsh-acp-agy-agents-hub#readme",
   "bugs": "https://github.com/heartacker/dsh-acp-agy-agents-hub/issues",
+  "engines": {
+    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
+  },
   "keywords": [
     "dsh",
     "dsh-plugin",
