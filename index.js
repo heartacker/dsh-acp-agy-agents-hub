@@ -2269,9 +2269,12 @@ export async function apply(ctx, config) {
   // Prompt guidance is best-effort: an unknown section-order constant or a
   // systemPrompt surface without .section must not fail the plugin load.
   try {
-    const order = typeof ctx.systemPrompt.getSectionOrder === 'function'
+    const rawOrder = typeof ctx.systemPrompt.getSectionOrder === 'function'
       ? ctx.systemPrompt.getSectionOrder('TOOL_EXTERNAL')
       : undefined
+    // rc.3 的 getSectionOrder 可能返回非有限值（日志实证 order must be a
+    // finite number）：非有限就不带 order 注册，交回宿主默认排序。
+    const order = Number.isFinite(rawOrder) ? rawOrder : undefined
     ctx.systemPrompt.section({
       name: 'tool:antigravity',
       ...(order !== undefined ? { order } : {}),
