@@ -2163,7 +2163,12 @@ export async function apply(ctx, config) {
       if (typeof process.resourcesPath === 'string' && process.resourcesPath !== '') {
         candidates.push(join(process.resourcesPath, 'icon.png'))
       }
-      try { candidates.push(resolve(shippedScope(), '..', '..', '..', '..', 'icon.png')) } catch { /* scope unavailable */ }
+      try {
+        // Walk up from the shipped scope towards the install's resources dir
+        // (layout differs between DSH NEXT and older Desktop installs).
+        let dir = dirname(shippedScope())
+        for (let i = 0; i < 4; i++, dir = dirname(dir)) candidates.push(join(dir, 'icon.png'))
+      } catch { /* scope unavailable */ }
       for (const file of candidates) {
         try {
           const body = readFileSync(file)
