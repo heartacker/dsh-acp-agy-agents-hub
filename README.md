@@ -94,7 +94,7 @@ flowchart LR
 | 执行模式 | 模式 chips → `session/set_mode` | ✅ |
 | 斜杠命令 | `available_commands_update` → **动态注册为 DSH 原生命令**（自动补全 + 描述 + owner 守卫） | ✅ |
 | 提示词引导 | `guidance` 配置注入新会话首帧 + agy 原生 `AGENTS.md` + copilot 原生 `.github/copilot-instructions.md` | ✅ 三层互补 |
-| 上下文用量 | `usage_update` → reasoning 区 `[context used/size]` | ✅ |
+| 上下文用量 | `usage_update` → reasoning 区 `[context used/size]`（每轮终值必现） | ✅ |
 | 会话恢复 | `session/list`（带 cwd）→ 选择器；`session/load` / `--conversation` 续接 | ✅ |
 | **ask-user 提问卡** | ACP 协议无此机制（仅 request_permission），无法实现 | ❌ 协议限制 |
 | 配额 /usage | 仅 agy（`/agy usage`）；copilot 等无 ACP 配额接口 | ⚠️ agy 专属 |

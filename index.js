@@ -3071,7 +3071,6 @@ export async function apply(ctx, config) {
           id: model,
           name: cached?.label || model,
           inputModalities: ['text', 'image'],
-          context: { contextWindow: 1_000_000 },
           defaultMaxTokens: 65_536,
         }
       }
@@ -3336,7 +3335,6 @@ export async function apply(ctx, config) {
             id: wanted,
             name: cached?.label || (wanted === 'default' ? providerLabel : wanted),
             inputModalities,
-            context: { contextWindow: 1_000_000 },
             defaultMaxTokens: 65_536,
           }
         }
@@ -3347,7 +3345,6 @@ export async function apply(ctx, config) {
           id,
           name: models.length > 0 ? (models[0].label || id) : providerLabel,
           inputModalities,
-          context: { contextWindow: 1_000_000 },
           defaultMaxTokens: 65_536,
         }
       }
@@ -3490,6 +3487,14 @@ export async function apply(ctx, config) {
               }
             } else if (event.type === 'done') {
               done = event
+              // Final agent-reported context reading (usage_update): mid-turn
+              // updates stay quiet once text flows, the closing state always lands.
+              const closing = done.context
+              if (closing !== undefined && closing !== null && Number.isFinite(closing.used)) {
+                yield* emitReasoning(closing.size !== undefined
+                  ? `[context ${closing.used}/${closing.size}]\n`
+                  : `[context ${closing.used}]\n`)
+              }
             }
           }
         } catch (error) {
@@ -3541,7 +3546,8 @@ export async function apply(ctx, config) {
               inputTokens: Number(done.usage.inputTokens ?? 0),
               outputTokens: Number(done.usage.outputTokens ?? 0),
               totalTokens: Number(done.usage.totalTokens ?? 0),
-              cacheReadTokens: Number(done.usage.cachedReadTokens ?? 0),
+              cacheReadTokens: Number(done.usage.cachedReadTokens ?? done.usage.cacheReadTokens ?? 0),
+              cacheWriteTokens: Number(done.usage.cachedWriteTokens ?? done.usage.cacheWriteTokens ?? 0),
               reasoningTokens: Number(done.usage.thoughtTokens ?? 0),
             },
           }

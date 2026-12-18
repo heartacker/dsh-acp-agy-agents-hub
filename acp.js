@@ -762,7 +762,9 @@ export class AcpRuntime {
    *   {type:'text', text}        — agent_message_chunk text delta
    *   {type:'tool', ...}         — tool_call / tool_call_update snapshot
    *   {type:'usage-context', used, size}
-   *   {type:'done', stopReason, usage}
+   *   {type:'done', stopReason, usage, context} — context carries the latest
+   *                                usage_update reading: the agent's own view
+   *                                of its context occupancy and capacity.
    * Aborting `signal` sends session/cancel and stops iterating.
    */
   async *prompt(key, promptInput, { signal } = {}) {
@@ -794,6 +796,8 @@ export class AcpRuntime {
     let wake = null
     let ended = false
     let failure = null
+    /** Latest `usage_update` reading ({used, size}) seen during this prompt. */
+    let lastUsageContext = null
 
     const push = event => {
       queue.push(event)
@@ -826,7 +830,10 @@ export class AcpRuntime {
       } else if (kind === 'usage_update') {
         const used = Number(update.used ?? update.update?.used ?? NaN)
         const size = Number(update.size ?? update.update?.size ?? NaN)
-        if (!Number.isNaN(used)) push({ type: 'usage-context', used, size: Number.isNaN(size) ? undefined : size })
+        if (!Number.isNaN(used)) {
+          lastUsageContext = { used, size: Number.isNaN(size) ? undefined : size }
+          push({ type: 'usage-context', used, size: lastUsageContext.size })
+        }
       }
       // session_info_update / available_commands_update: cached elsewhere, not streamed.
     }
@@ -846,7 +853,7 @@ export class AcpRuntime {
       .then(
         result => {
           ended = true
-          push({ type: 'done', stopReason: result?.stopReason ?? 'end_turn', usage: result?.usage })
+          push({ type: 'done', stopReason: result?.stopReason ?? 'end_turn', usage: result?.usage, context: lastUsageContext ?? undefined })
         },
         error => {
           failure = error
