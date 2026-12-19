@@ -164,6 +164,17 @@ const AGY_MODES = new Set(['accept-edits', 'auto', 'plan'])
 const AGY_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
 /** Backend ids a configured acpAgents entry must not shadow. */
 const RESERVED_ACP_AGENT_IDS = new Set(['direct', 'antigravity', 'antigravity-acp'])
+/** Fallback context capacity for ACP adapter models. DSH's model-switch
+ * compaction (compaction-basic) requires context.contextWindow on the
+ * resolved model — without it every acp-* switch fails with
+ * MODEL_SWITCH_COMPACTION_FAILED. 128k keeps DSH-side history pruning
+ * ahead of common ACP agent limits; override per agent via the
+ * acpAgents entry's contextWindow field. */
+const DEFAULT_ACP_CONTEXT_WINDOW = 128_000
+/** Direct antigravity adapter capacity: the catalog is Gemini-dominated
+ * (1M-class) and agy holds conversation history server-side, so DSH-side
+ * compaction should stay rare. */
+const DIRECT_ANTIGRAVITY_CONTEXT_WINDOW = 1_000_000
 
 const DEFAULT_TOOL_TIMEOUT_MS = 15 * 60_000
 const DEFAULT_PRINT_TIMEOUT = '1h'
@@ -208,6 +219,9 @@ function normalizeAcpAgentEntries(raw, { warn = () => {}, strict = false } = {})
     const initialize = entry.initialize === 'required' || entry.initialize === 'best-effort' ? entry.initialize : undefined
     if (initialize === undefined && entry.initialize !== undefined) fail(`"${id}" 的 initialize "${entry.initialize}" 未知，已回退运行时默认`)
     const initializeTimeoutMs = Number.isInteger(entry.initializeTimeoutMs) && entry.initializeTimeoutMs > 0 ? entry.initializeTimeoutMs : undefined
+    const contextWindow = entry.contextWindow === undefined ? undefined
+      : (Number.isInteger(entry.contextWindow) && entry.contextWindow > 0 ? entry.contextWindow : undefined)
+    if (entry.contextWindow !== undefined && contextWindow === undefined) fail(`"${id}" 的 contextWindow 必须是正整数`)
     const guidance = nonBlank(entry.guidance) ?? undefined
     seen.add(id)
     agents.push({
@@ -217,7 +231,8 @@ function normalizeAcpAgentEntries(raw, { warn = () => {}, strict = false } = {})
       args,
       ...(framing !== undefined ? { framing } : {}),
       ...(initialize !== undefined ? { initialize } : {}),
-      ...(initializeTimeoutMs !== undefined ? { initializeTimeoutMs } : {}),
+    ...(initializeTimeoutMs !== undefined ? { initializeTimeoutMs } : {}),
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
       ...(guidance !== undefined ? { guidance } : {}),
     })
   }
@@ -3087,6 +3102,7 @@ export async function apply(ctx, config) {
           id: model,
           name: cached?.label || model,
           inputModalities: ['text', 'image'],
+          context: { contextWindow: DIRECT_ANTIGRAVITY_CONTEXT_WINDOW },
           defaultMaxTokens: 65_536,
         }
       }
@@ -3296,6 +3312,7 @@ export async function apply(ctx, config) {
      */
     const makeAcpAdapter = (runtime, providerId, providerLabel, guidance = '') => {
       const backendId = backendIdOfProvider(providerId)
+      const agentContextWindow = acpAgents.find(a => a.id === backendId)?.contextWindow ?? DEFAULT_ACP_CONTEXT_WINDOW
       const agentGuidance = nonBlank(guidance) ?? ''
       const modalitiesFor = () => (
         providerId === 'antigravity-acp' || runtime.promptCapabilities?.image === true
@@ -3321,6 +3338,7 @@ export async function apply(ctx, config) {
               id: m.id,
               name: m.label || m.id,
               inputModalities,
+              context: { contextWindow: agentContextWindow },
             }))
           }
           // Catalog-less agents (copilot's session/new reports no models
@@ -3332,6 +3350,7 @@ export async function apply(ctx, config) {
               id: 'default',
               name: providerLabel,
               inputModalities,
+              context: { contextWindow: agentContextWindow },
             }]
           }
           return []
@@ -3351,6 +3370,7 @@ export async function apply(ctx, config) {
             id: wanted,
             name: cached?.label || (wanted === 'default' ? providerLabel : wanted),
             inputModalities,
+            context: { contextWindow: agentContextWindow },
             defaultMaxTokens: 65_536,
           }
         }
@@ -3361,6 +3381,7 @@ export async function apply(ctx, config) {
           id,
           name: models.length > 0 ? (models[0].label || id) : providerLabel,
           inputModalities,
+          context: { contextWindow: agentContextWindow },
           defaultMaxTokens: 65_536,
         }
       }

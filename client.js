@@ -1210,6 +1210,7 @@
             argsText: Array.isArray(entry?.args) ? entry.args.join(' ') : String(entry?.args ?? ''),
             framing: entry?.framing === 'ndjson' ? 'ndjson' : entry?.framing === 'lsp' ? 'lsp' : '',
             initialize: entry?.initialize === 'best-effort' ? 'best-effort' : entry?.initialize === 'required' ? 'required' : '',
+            contextWindow: entry?.contextWindow === undefined || entry?.contextWindow === null ? '' : String(entry.contextWindow),
           }))
           const nextDraft = { ...config, acpAgents: agents }
           setDraft(nextDraft)
@@ -1258,7 +1259,7 @@
       }))
       const addAgent = () => setDraft(prev => ({
         ...(prev ?? {}),
-        acpAgents: [...(Array.isArray(prev?.acpAgents) ? prev.acpAgents : []), { id: '', label: '', command: '', argsText: '', framing: '', initialize: '' }],
+        acpAgents: [...(Array.isArray(prev?.acpAgents) ? prev.acpAgents : []), { id: '', label: '', command: '', argsText: '', framing: '', initialize: '', contextWindow: '' }],
       }))
       const removeAgent = index => setDraft(prev => ({
         ...(prev ?? {}),
@@ -1293,6 +1294,8 @@
             const command = String(entry?.command ?? '').trim()
             const label = String(entry?.label ?? '').trim()
             const argsText = String(entry?.argsText ?? '').trim()
+            const contextWindowRaw = String(entry?.contextWindow ?? '').trim()
+            const contextWindow = Number(contextWindowRaw)
             return {
               ...(id !== '' ? { id } : {}),
               ...(label !== '' && label !== id ? { label } : {}),
@@ -1300,6 +1303,7 @@
               ...(argsText !== '' ? { args: argsText.split(/\s+/) } : {}),
               ...(entry?.framing === 'lsp' || entry?.framing === 'ndjson' ? { framing: entry.framing } : {}),
               ...(entry?.initialize === 'required' || entry?.initialize === 'best-effort' ? { initialize: entry.initialize } : {}),
+              ...(contextWindowRaw !== '' ? { contextWindow } : {}),
             }
           })
         }
@@ -1444,9 +1448,16 @@
                         onChange: e => setAgentField(index, 'initialize', e.target.value),
                         disabled: !canEdit,
                       },
-                        h('option', { value: '' }, 'initialize：默认（required）'),
+                      h('option', { value: '' }, 'initialize：默认（required）'),
                         h('option', { value: 'required' }, 'required（必须应答）'),
                         h('option', { value: 'best-effort' }, 'best-effort（超时放行）')),
+                      h('input', {
+                        className: 'ahub-set-input',
+                        placeholder: 'contextWindow（正整数，默认 128000）',
+                        value: String(entry?.contextWindow ?? ''),
+                        onChange: e => setAgentField(index, 'contextWindow', e.target.value),
+                        disabled: !canEdit,
+                      }),
                     ),
                     h('div', { className: 'ahub-set-actions' },
                       h('button', { className: 'ahub-set-btn', onClick: () => removeAgent(index), disabled: !canEdit }, '移除'),
