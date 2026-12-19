@@ -148,7 +148,7 @@ DSH 设置面板新增一级分区 **Agent Hub**（同时出现在「插件」�
 - **接管后端**：各后端可用状态 + 模型数 + **⟳ 立即嗅探**（等价胶囊中键刷新，主动拉起 agy 探测目录并写盘）；
 - **默认接管**：新会话外部 Agent 的默认后端（direct / antigravity-acp / acp-*）；
 - **运行偏好**：权限模式（skip/ask）、启动预热开关、斜杠命令绑定、agy 可执行文件、超时与截断上限、guidance —— 保存即写回 profile 行配置（configEditor），插件自动重载生效；
-- **额外 ACP 后端（acpAgents）**：条目增删改（id / label / command / args / framing / initialize / contextWindow），与其他偏好一起经 configEditor 写回并重载，校验规则与启动时一致（严格模式：非法条目直接报错，不静默丢弃）。`contextWindow`（正整数，默认 128000）供 DSH 模型切换时的上下文压缩计算容量，缺失时 acp-* 切换会报 MODEL_SWITCH_COMPACTION_FAILED。
+- **额外 ACP 后端（acpAgents）**：条目增删改（id / label / command / args / framing / initialize / contextWindow），与其他偏好一起经 configEditor 写回并重载，校验规则与启动时一致（严格模式：非法条目直接报错，不静默丢弃）。`contextWindow`（正整数，默认 262144）供 DSH 模型切换时的上下文压缩计算容量，缺失时 acp-* 切换会报 MODEL_SWITCH_COMPACTION_FAILED。
 
 目录探测是**懒加载**的（`probeOnStart: false` 默认）：只有主动嗅探、切换接管者或调用 antigravity_* 工具时才拉起 agy 进程；探测结果变化会发布 `llm/models-updated`，右侧模型选择器自动补全，无需重启。这样也顺带避免 Windows 上 agy 自身子进程弹出黑色控制台窗口的骚扰。
 

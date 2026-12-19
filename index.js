@@ -3371,7 +3371,7 @@ export async function apply(ctx, config) {
             name: cached?.label || (wanted === 'default' ? providerLabel : wanted),
             inputModalities,
             context: { contextWindow: agentContextWindow },
-            defaultMaxTokens: 65_536,
+            defaultMaxTokens: 32_768,
           }
         }
         // No explicit model: the catalog's first entry, else the default row.
@@ -3382,7 +3382,7 @@ export async function apply(ctx, config) {
           name: models.length > 0 ? (models[0].label || id) : providerLabel,
           inputModalities,
           context: { contextWindow: agentContextWindow },
-          defaultMaxTokens: 65_536,
+          defaultMaxTokens: 32_768,
         }
       }
       async *stream(options) {

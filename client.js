@@ -1453,7 +1453,7 @@
                         h('option', { value: 'best-effort' }, 'best-effort（超时放行）')),
                       h('input', {
                         className: 'ahub-set-input',
-                        placeholder: 'contextWindow（正整数，默认 128000）',
+                        placeholder: 'contextWindow（正整数，默认 262144）',
                         value: String(entry?.contextWindow ?? ''),
                         onChange: e => setAgentField(index, 'contextWindow', e.target.value),
                         disabled: !canEdit,
