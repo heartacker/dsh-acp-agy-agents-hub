@@ -2169,11 +2169,13 @@ export async function apply(ctx, config) {
       },
     }), 'dsh-agent-hub: GET /agent-hub/history')
     /**
-     * GET /agent-hub/icon?id=dsh|agy|copilot
+     * GET /agent-hub/icon?id=dsh|agy|copilot|codex|claude
      * Official segment icons for the takeover capsule, fetched once per
      * process and cached in memory: dsh prefers this install's own
-     * resources/icon.png (falling back to deepseek.com's favicon), agy and
-     * copilot ride Google's favicon service of their official domains.
+     * resources/icon.png (falling back to deepseek.com's favicon); agy,
+     * copilot, codex and claude ride Google's favicon service of their
+     * official domains. Unreachable (e.g. blocked networks) answers 404
+     * and the client falls back to its inline brand SVGs.
      * Any failure answers 404 and the client falls back to inline glyphs.
      */
     const segmentIcons = new Map()
@@ -2210,6 +2212,8 @@ export async function apply(ctx, config) {
         ?? await readRemoteIcon('https://www.google.com/s2/favicons?domain=deepseek.com&sz=128'),
       agy: () => readRemoteIcon('https://www.google.com/s2/favicons?domain=antigravity.google&sz=128'),
       copilot: () => readRemoteIcon('https://www.google.com/s2/favicons?domain=github.com&sz=128'),
+      codex: () => readRemoteIcon('https://www.google.com/s2/favicons?domain=openai.com&sz=128'),
+      claude: () => readRemoteIcon('https://www.google.com/s2/favicons?domain=claude.ai&sz=128'),
     }
     ctx.effect(() => webServer.register({
       kind: 'exact',
