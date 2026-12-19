@@ -3388,7 +3388,12 @@ export async function apply(ctx, config) {
       async *stream(options) {
         const isAux = options.purpose !== undefined && options.purpose !== 'agent-loop'
         const sessionId = typeof options.sessionId === 'string' && options.sessionId !== '' ? options.sessionId : undefined
-        const key = isAux ? `dsh-agent-hub:aux:${randomUUID()}` : (sessionId ?? 'dsh-agent-hub:anonymous')
+        // Aux calls (session-title generation and other host side-jobs) share
+        // ONE session per backend: a random key here made every aux prompt
+        // session/new a fresh agent-side thread (codex app filled with
+        // 'Generate the session title…' duplicates). The shared session is
+        // self-cleaning via idle dispose; aux prompts are self-contained.
+        const key = isAux ? `dsh-agent-hub:aux:${backendId}` : (sessionId ?? 'dsh-agent-hub:anonymous')
         const cwd = resolveSessionCwd(sessionId, options.messages)
         const wasInMemory = !isAux && runtime.sessions.has(key)
         const persistedAcpId = !isAux && sessionId !== undefined
@@ -3543,8 +3548,6 @@ export async function apply(ctx, config) {
           const message = `${providerId}: ${error instanceof Error ? error.message : String(error)}`
           if (typeof LlmErrorCtor === 'function') throw new LlmErrorCtor(message, 'TRANSPORT')
           throw new Error(message)
-        } finally {
-          if (isAux) runtime.resetSession(key)
         }
 
         if (options.signal?.aborted) {
