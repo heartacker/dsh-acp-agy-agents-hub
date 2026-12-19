@@ -31,3 +31,19 @@
             args: ['--acp']
             framing: ndjson          # 行分帧（agy acp 走默认 lsp Content-Length 分帧）
             initialize: best-effort  # initialize 失败时不让该后端整体不可用
+          # Codex CLI（@openai/codex，本机已装并登录）经官方 ACP 适配器桥接：
+          # ndjson + required，真机握手拿到 53 个模型（gpt-6.3-astra[*] 等）。
+          - id: codex
+            label: Codex
+            command: codex-acp.cmd
+            args: []
+            framing: ndjson
+            initialize: required
+          # Claude Code（2.1.353）经 Zed 官方适配器桥接：ndjson + required，
+          # 真机握手拿到 4 个模型（default/opus/opus[1m]/haiku）；prompt 需先 `claude` 登录。
+          - id: claude
+            label: Claude Code
+            command: claude-code-acp.cmd
+            args: []
+            framing: ndjson
+            initialize: required
