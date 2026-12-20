@@ -1358,10 +1358,11 @@ export async function apply(ctx, config) {
     const framing = agent.framing ?? plan?.framing
     const initialize = agent.initialize ?? plan?.initialize
     const initializeTimeoutMs = agent.initializeTimeoutMs ?? plan?.initializeTimeoutMs
+    const env = plan !== null ? plan.env : agent.env
     mountAcpRuntime(agent.id, {
       executable: plan?.command ?? agent.command,
       spawnArgs: plan?.args ?? agent.args,
-      ...(plan?.env !== undefined && Object.keys(plan.env).length > 0 ? { env: plan.env } : {}),
+      ...(env !== undefined && Object.keys(env ?? {}).length > 0 ? { env } : {}),
       ...(framing !== undefined ? { framing } : {}),
       ...(initialize !== undefined ? { initialize } : {}),
       ...(initializeTimeoutMs !== undefined ? { initializeTimeoutMs } : {}),

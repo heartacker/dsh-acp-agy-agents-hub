@@ -334,7 +334,7 @@ export const ACP_AGENT_PRESETS = {
   },
   deepagents: {
     label: 'DeepAgents',
-    executables: ['deepagents-acp', 'deepagents'],
+    executables: ['deepagents-acp'],
     args: [],
     npxPackage: 'deepagents-acp',
     framing: 'ndjson',
@@ -363,7 +363,7 @@ export const ACP_AGENT_PRESETS = {
   },
   'fast-agent': {
     label: 'fast-agent',
-    executables: ['fast-agent-acp', 'fast-agent'],
+    executables: ['fast-agent-acp'],
     args: [],
     uvxPackage: 'fast-agent-acp',
     uvxArgs: ['-x'],
@@ -607,7 +607,11 @@ export function resolveAcpAgentEntry(entry, preset, options = {}) {
     const npx = find('npx')
     if (npx !== null) {
       command = npx
-      args.push('-y', preset.npxPackage, ...(Array.isArray(preset.npxArgs) ? preset.npxArgs : []))
+      // Runner form replaces the native-form args wholesale (a preset like
+      // bob carries native args ['acp'] that would corrupt `npx -y pkg acp`);
+      // explicit entry args still ride along after the package.
+      args.length = 0
+      args.push('-y', preset.npxPackage, ...(Array.isArray(preset.npxArgs) ? preset.npxArgs : []), ...(entry.args ?? []))
       source = 'npx'
     }
   }
@@ -615,7 +619,8 @@ export function resolveAcpAgentEntry(entry, preset, options = {}) {
     const uvx = find('uvx')
     if (uvx !== null) {
       command = uvx
-      args.push(preset.uvxPackage, ...(Array.isArray(preset.uvxArgs) ? preset.uvxArgs : []))
+      args.length = 0
+      args.push(preset.uvxPackage, ...(Array.isArray(preset.uvxArgs) ? preset.uvxArgs : []), ...(entry.args ?? []))
       source = 'uvx'
     }
   }
