@@ -374,6 +374,8 @@ export class AcpRuntime {
     this.activeSignals = new Map()
     /** key → tail Promise for serializing prompt() calls per session key */
     this.sessionQueues = new Map()
+    /** key → in-flight session() creation promise (per-key creation lock) */
+    this.sessionCreating = new Map()
     /** key → slash commands from the last available_commands_update */
     this.sessionCommands = new Map()
     /** per-key update listeners (key, update) => void */
@@ -494,6 +496,7 @@ export class AcpRuntime {
     this.loadingSessions.clear()
     this.activePrompts.clear()
     this.sessionCommands.clear()
+    this.sessionCreating.clear()
     this.log('warn', 'connection closed; session registry cleared')
   }
 
@@ -671,6 +674,23 @@ export class AcpRuntime {
     await this.ensure()
     const existing = this.sessions.get(key)
     if (existing !== undefined) return existing
+    // Serialize creation per key: concurrent callers (two aux title jobs firing
+    // together) would otherwise both see the registry empty and session/new
+    // twice — the agent side ends up with two threads for one key (observed in
+    // the codex app as duplicate threads created ~1ms apart).
+    const inFlight = this.sessionCreating.get(key)
+    if (inFlight !== undefined) return inFlight
+    const creation = this.createSession(key, cwd, options)
+    this.sessionCreating.set(key, creation)
+    try {
+      return await creation
+    } finally {
+      if (this.sessionCreating.get(key) === creation) this.sessionCreating.delete(key)
+    }
+  }
+
+  /** Unlocked session creation — only call via session() (the per-key lock). */
+  async createSession(key, cwd, options = {}) {
     const effectiveCwd = cwd ?? process.cwd()
     const resumeSessionId = typeof options?.resumeSessionId === 'string' && options.resumeSessionId.trim() !== ''
       ? options.resumeSessionId.trim()
@@ -950,6 +970,7 @@ export class AcpRuntime {
     this.activePrompts.clear()
     this.sessionQueues.clear()
     this.sessionCommands.clear()
+    this.sessionCreating.clear()
   }
 }
 
