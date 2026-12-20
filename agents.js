@@ -532,12 +532,12 @@ export function presetNameOf(entry, presets = ACP_AGENT_PRESETS) {
 /**
  * Sniff whether a preset is usable on this machine — the gate that decides
  * whether the hub shows the agent at all (absent → silent, no backend row):
- *   - adapter executable on PATH → usable as-is;
- *   - env-var adapters (codex/claude shape) additionally require the native
- *     CLI on PATH before falling back to the npx package — an adapter with
- *     nothing to drive is not "available";
- *   - self-contained presets (no envVar): npx/uvx runner on PATH is enough
- *     (the package itself carries the agent; first start pays the download).
+ *   - adapter/agent executable on PATH → usable as-is (the ONLY sniff signal);
+ *   - everything else stays silent: a runner being available (npx/uvx could
+ *     download the package) does not count — unprobed placeholder backends
+ *     would otherwise litter the picker with red "unavailable" badges. Users
+ *     opt into not-installed agents with an explicit acpAgents entry, whose
+ *     launch still falls back to the npx/uvx runner.
  * @returns A resolved launch plan, or null when the preset stays silent.
  */
 export function sniffPreset(preset, options = {}) {
@@ -552,12 +552,12 @@ export function sniffPreset(preset, options = {}) {
     const plan = resolveAcpAgentEntry({ command: adapter }, preset, options)
     return plan !== null ? { ...plan, source: 'path' } : null
   }
-  const envVar = typeof preset.nativeExecutableEnvVar === 'string' ? preset.nativeExecutableEnvVar : ''
-  if (envVar !== '') {
-    const hasNative = (Array.isArray(preset.nativeExecutables) ? preset.nativeExecutables : []).some(name => find(name) !== null)
-    if (!hasNative) return null
-  }
-  return resolveAcpAgentEntry({}, preset, options)
+  // Strict local-presence sniffing: a runner being available (npx/uvx could
+  // download the package on demand) does NOT count — otherwise every npm
+  // machine surfaces deepagents/glm/pi/… as backends that cannot probe until a
+  // download succeeds, painting the picker with red "unavailable" badges.
+  // Runner fallback stays available for explicit acpAgents entries.
+  return null
 }
 
 /**

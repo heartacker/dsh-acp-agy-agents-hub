@@ -153,8 +153,8 @@ dsh plugin add dsh-acp-agy-agents-hub
 
 `agents.js` 内置 **48 个 ACP 预设**（对齐 Octopus Catalog 的全部 ACP agent，agy 已由 `antigravity-acp` 内置故不在预设内）。apply() 时扫描 PATH 做嗅探：
 
-- **嗅探到 → 自动挂载并出现在接管列表**：适配器本体在 PATH；或自包含包（deepagents/glm/pi/nova/dirac/dimcode/bob…）有 npx/uvx runner（首次使用按需拉包，initialize 超时放宽到 180s）；或 envVar 适配器（codex/claude 形态）的本地 CLI 在 PATH。
-- **没嗅探到 → 静默**：不出现在后端列表、不报错（仅一条 info 汇总）。
+- **嗅探到 → 自动挂载并出现在接管列表**：仅当适配器/agent 可执行文件真实存在于 PATH（本地已安装）。
+- **没嗅探到 → 静默**：不出现在后端列表、不报错（仅一条 info 汇总）。仅有 npx/uvx runner（包本体未装）不算嗅探到 —— 否则每台 npm 机器都会显示一排拉不起来的占位后端；想用未安装的包，显式加一条 `acpAgents` 条目（启动时 npx/uvx 按需拉包，initialize 超时放宽 180s）。
 - 显式 `acpAgents` 条目同 id 时优先，预设不再重复嗅探；设置中心「嗅探内置预设 agent」开关（`acpSniff`，默认开）可整体关闭。
 - 预设保证"能启动、能会话、能权限/命令采集"；各 CLI 的方言级 quirks（如 gemini 工具名编码在 toolCallId）由 acp.js 的容错解析尽力兜住，特化适配按需再补。
 
