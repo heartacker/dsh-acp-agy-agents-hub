@@ -1159,6 +1159,37 @@ export async function apply(ctx, config) {
   } catch { /* fresh state */ }
   // Seed from the persisted bindings so pre-registry DSH conversations filter too.
   for (const [, convId] of sessionConvMap) markOwnedConv('direct', convId, 'bind')
+
+  /**
+   * Persisted aux ACP session ids per backend (~/.dsh/agent-hub-aux-sessions.json).
+   * Aux calls (session-title generation and other host side-jobs) share ONE
+   * agent-side thread per backend (v0.4.4). That thread lives only in the
+   * runtime registry, so every plugin reload / DSH restart / idle dispose
+   * abandoned it and the next aux prompt opened a fresh one — littering the
+   * agent's own history (codex app threads, agy conversations) with orphans.
+   * Persisting the id and resuming via session/load keeps exactly one aux
+   * thread per backend across restarts; a stale id self-heals (load falls
+   * back to session/new and the new id is remembered).
+   */
+  const AUX_SESSIONS_FILE = join(settings.stateDir, 'agent-hub-aux-sessions.json')
+  const auxSessions = (() => {
+    try {
+      const stored = JSON.parse(readFileSync(AUX_SESSIONS_FILE, 'utf8'))
+      const map = new Map()
+      for (const [backend, id] of Object.entries(stored ?? {})) {
+        if (typeof backend === 'string' && backend !== '' && typeof id === 'string' && id !== '') map.set(backend, id)
+      }
+      return map
+    } catch { /* fresh state */ }
+  })()
+  const rememberAuxSession = (backendId, acpSessionId) => {
+    if (typeof acpSessionId !== 'string' || acpSessionId === '' || auxSessions.get(backendId) === acpSessionId) return
+    auxSessions.set(backendId, acpSessionId)
+    try {
+      mkdirSync(settings.stateDir, { recursive: true })
+      writeFileSync(AUX_SESSIONS_FILE, JSON.stringify(Object.fromEntries(auxSessions)), 'utf8')
+    } catch { /* best effort */ }
+  }
   for (const [, binding] of sessionBindings) {
     if (typeof binding?.directConvId === 'string' && binding.directConvId !== '') markOwnedConv('direct', binding.directConvId, 'bind')
     for (const [backendId, convId] of Object.entries(binding?.acpSessions ?? {})) {
@@ -3544,13 +3575,17 @@ export async function apply(ctx, config) {
         let entry = null
         try {
           // Ensure the session exists (resuming persisted ACP session when possible), then align model/mode.
+          // Aux shares one agent-side thread per backend and now resumes it across
+          // restarts too, so plugin reloads stop spawning orphan title threads.
+          const persistedResumeId = isAux ? auxSessions.get(backendId) : persistedAcpId
           entry = await runtime.session(
             key,
             cwd,
-            !isAux && typeof persistedAcpId === 'string' && persistedAcpId !== ''
-              ? { resumeSessionId: persistedAcpId }
+            typeof persistedResumeId === 'string' && persistedResumeId !== ''
+              ? { resumeSessionId: persistedResumeId }
               : undefined,
           )
+          if (isAux) rememberAuxSession(backendId, entry.acpSessionId)
           const hasExistingConv = !isAux && (wasInMemory || entry.resumed === true)
           if (!isAux && sessionId !== undefined) {
             const owner = backendId === 'antigravity-acp' ? 'agy' : backendId
