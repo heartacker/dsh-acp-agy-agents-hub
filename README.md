@@ -132,14 +132,32 @@ dsh plugin add dsh-acp-agy-agents-hub
     probeOnStart: false     # true = 启动 2 秒后后台探测全部后端（老自动识别）；默认懒加载
     guidance: ''            # 提示词引导：注入每个新建外部会话的首个 prompt
     acpAgents:              # 额外 ACP stdio agent（每项一个常驻运行时 + provider）
-      - id: copilot
-        label: GitHub Copilot
-        command: copilot.cmd
+      # 内置预设（agents.js）：id 命中 codex/claude/copilot/gemini/qwen/kimi 时
+      # command 都可以省 —— 启动时按 PATH → 官方 npx 适配器 自动解析，
+      # 并注入本地 CLI 环境变量（CLAUDE_CODE_EXECUTABLE / CODEX_PATH）。
+      - id: copilot           # 预设：copilot --acp（NDJSON + best-effort 自动带上）
+      - id: claude            # 预设：claude-agent-acp / claude-code-acp 适配器
+      - id: codex             # 预设：codex-acp 适配器（CODEX_PATH 指本地 codex）
+      # 自定义 agent 仍然全手写：
+      - id: myagent
+        label: My Agent
+        command: myagent.cmd
         args: ['--acp']
-        framing: ndjson          # agy acp 走默认 lsp Content-Length 帧
-        initialize: best-effort  # initialize 失败不让该后端整体不可用
+        framing: ndjson          # ACP 规范帧；agy acp 走 lsp Content-Length（预设已带）
+        initialize: required
+        # env: { MY_VAR: 'x' }    # 额外子进程环境变量
         # guidance: '...'        # 覆盖全局 guidance
 ```
+
+## 内置预设与嗅探（acpSniff）
+
+`agents.js` 内置 **48 个 ACP 预设**（对齐 Octopus Catalog 的全部 ACP agent，agy 已由 `antigravity-acp` 内置故不在预设内）。apply() 时扫描 PATH 做嗅探：
+
+- **嗅探到 → 自动挂载并出现在接管列表**：适配器本体在 PATH；或自包含包（deepagents/glm/pi/nova/dirac/dimcode/bob…）有 npx/uvx runner（首次使用按需拉包，initialize 超时放宽到 180s）；或 envVar 适配器（codex/claude 形态）的本地 CLI 在 PATH。
+- **没嗅探到 → 静默**：不出现在后端列表、不报错（仅一条 info 汇总）。
+- 显式 `acpAgents` 条目同 id 时优先，预设不再重复嗅探；设置中心「嗅探内置预设 agent」开关（`acpSniff`，默认开）可整体关闭。
+- 预设保证"能启动、能会话、能权限/命令采集"；各 CLI 的方言级 quirks（如 gemini 工具名编码在 toolCallId）由 acp.js 的容错解析尽力兜住，特化适配按需再补。
+
 
 ## 设置中心：Agent Hub 分区
 
@@ -147,8 +165,8 @@ DSH 设置面板新增一级分区 **Agent Hub**（同时出现在「插件」�
 
 - **接管后端**：各后端可用状态 + 模型数 + **⟳ 立即嗅探**（等价胶囊中键刷新，主动拉起 agy 探测目录并写盘）；
 - **默认接管**：新会话外部 Agent 的默认后端（direct / antigravity-acp / acp-*）；
-- **运行偏好**：权限模式（skip/ask）、启动预热开关、斜杠命令绑定、agy 可执行文件、超时与截断上限、guidance —— 保存即写回 profile 行配置（configEditor），插件自动重载生效；
-- **额外 ACP 后端（acpAgents）**：条目增删改（id / label / command / args / framing / initialize / contextWindow），与其他偏好一起经 configEditor 写回并重载，校验规则与启动时一致（严格模式：非法条目直接报错，不静默丢弃）。`contextWindow`（正整数，默认 262144）供 DSH 模型切换时的上下文压缩计算容量，缺失时 acp-* 切换会报 MODEL_SWITCH_COMPACTION_FAILED。
+- **运行偏好**：权限模式（skip/ask）、启动预热开关、**嗅探内置预设 agent（acpSniff）**、斜杠命令绑定、agy 可执行文件、超时与截断上限、guidance —— 保存即写回 profile 行配置（configEditor），插件自动重载生效；
+- **额外 ACP 后端（acpAgents）**：条目增删改（id / label / **preset** / command / args / framing / initialize / contextWindow），与其他偏好一起经 configEditor 写回并重载，校验规则与启动时一致（严格模式：非法条目直接报错，不静默丢弃）。选 preset 后 command 可留空（自动解析并预填 framing/initialize），id 即预设名时也可不选。`contextWindow`（正整数，默认 262144）供 DSH 模型切换时的上下文压缩计算容量，缺失时 acp-* 切换会报 MODEL_SWITCH_COMPACTION_FAILED。
 
 目录探测是**懒加载**的（`probeOnStart: false` 默认）：只有主动嗅探、切换接管者或调用 antigravity_* 工具时才拉起 agy 进程；探测结果变化会发布 `llm/models-updated`，右侧模型选择器自动补全，无需重启。这样也顺带避免 Windows 上 agy 自身子进程弹出黑色控制台窗口的骚扰。
 
@@ -205,6 +223,7 @@ DSH 设置面板新增一级分区 **Agent Hub**（同时出现在「插件」�
 - `session/update`：agent_message_chunk（实时文本）/ agent_thought_chunk（思考链）/ plan / tool_call(_update) / usage_update / available_commands_update（斜杠命令采集）
 - `session/request_permission`：扁平 options 数组（与规范的嵌套形状不同），回答原样回显选项对象
 - Windows npm 垫片：.cmd/.bat 自动经 `cmd.exe /d /s /c` 启动
+- **适配器解析（agents.js 预设）**：command 省略时按 PATH → 官方 npx 包（`npx -y @agentclientprotocol/*`）解析；PATH 扫描只认 Node 可 spawn 的 .com/.exe/.cmd/.bat（跳过 npm 的无扩展名 bash shim）；`CLAUDE_CODE_EXECUTABLE`/`CODEX_PATH` 指向本地 CLI，且按预设把 .cmd shim 解析到 node_modules 内真实目标（claude shim 实为 `bin/claude.exe`）——参照 Octopus 的 catalog/adapter 层
 - 空闲 10 分钟自动回收连接；同会话 prompt 串行化；崩溃自动重启
 
 ## 斜杠命令作为标准接口

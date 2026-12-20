@@ -1206,13 +1206,14 @@
           const agents = (Array.isArray(config.acpAgents) ? config.acpAgents : []).map(entry => ({
             id: String(entry?.id ?? ''),
             label: String(entry?.label ?? ''),
+            preset: String(entry?.preset ?? ''),
             command: String(entry?.command ?? ''),
             argsText: Array.isArray(entry?.args) ? entry.args.join(' ') : String(entry?.args ?? ''),
             framing: entry?.framing === 'ndjson' ? 'ndjson' : entry?.framing === 'lsp' ? 'lsp' : '',
             initialize: entry?.initialize === 'best-effort' ? 'best-effort' : entry?.initialize === 'required' ? 'required' : '',
             contextWindow: entry?.contextWindow === undefined || entry?.contextWindow === null ? '' : String(entry.contextWindow),
           }))
-          const nextDraft = { ...config, acpAgents: agents }
+          const nextDraft = { ...config, acpAgents: agents, presets: Array.isArray(next?.presets) ? next.presets : [], acpSniff: config?.acpSniff !== false }
           setDraft(nextDraft)
           setOriginalAgentsKey(JSON.stringify(agents))
           setCanEdit(next?.canEdit === true)
@@ -1257,9 +1258,29 @@
         ...(prev ?? {}),
         acpAgents: (Array.isArray(prev?.acpAgents) ? prev.acpAgents : []).map((entry, i) => (i === index ? { ...entry, [key]: value } : entry)),
       }))
+      // 选择 preset：自动填显示名 / args / framing / initialize（label 与 args
+      // 仅在留空时填，避免覆盖用户输入；切换为“自定义”只清 preset 字段）。
+      const setAgentPreset = (index, presetId) => {
+        const preset = (Array.isArray(draft?.presets) ? draft.presets : []).find(p => p?.id === presetId)
+        setDraft(prev => ({
+          ...(prev ?? {}),
+          acpAgents: (Array.isArray(prev?.acpAgents) ? prev.acpAgents : []).map((entry, i) => {
+            if (i !== index) return entry
+            if (preset === undefined) return { ...entry, preset: presetId }
+            return {
+              ...entry,
+              preset: presetId,
+              ...(String(entry.label ?? '').trim() === '' && preset.label ? { label: preset.label } : {}),
+              ...(String(entry.argsText ?? '').trim() === '' && Array.isArray(preset.args) && preset.args.length > 0 ? { argsText: preset.args.join(' ') } : {}),
+              framing: typeof preset.framing === 'string' ? preset.framing : '',
+              initialize: typeof preset.initialize === 'string' ? preset.initialize : '',
+            }
+          }),
+        }))
+      }
       const addAgent = () => setDraft(prev => ({
         ...(prev ?? {}),
-        acpAgents: [...(Array.isArray(prev?.acpAgents) ? prev.acpAgents : []), { id: '', label: '', command: '', argsText: '', framing: '', initialize: '', contextWindow: '' }],
+        acpAgents: [...(Array.isArray(prev?.acpAgents) ? prev.acpAgents : []), { id: '', label: '', preset: '', command: '', argsText: '', framing: '', initialize: '', contextWindow: '' }],
       }))
       const removeAgent = index => setDraft(prev => ({
         ...(prev ?? {}),
@@ -1276,6 +1297,7 @@
           permissions: draft.permissions === 'ask' ? 'ask' : 'skip',
           bindSlashCommands: draft.bindSlashCommands === true,
           probeOnStart: draft.probeOnStart === true,
+          acpSniff: draft.acpSniff !== false,
           guidance: typeof draft.guidance === 'string' ? draft.guidance : '',
         }
         const cli = String(draft.cli ?? '').trim()
@@ -1299,6 +1321,7 @@
             return {
               ...(id !== '' ? { id } : {}),
               ...(label !== '' && label !== id ? { label } : {}),
+              ...(String(entry?.preset ?? '') !== '' ? { preset: String(entry.preset) } : {}),
               ...(command !== '' ? { command } : {}),
               ...(argsText !== '' ? { args: argsText.split(/\s+/) } : {}),
               ...(entry?.framing === 'lsp' || entry?.framing === 'ndjson' ? { framing: entry.framing } : {}),
@@ -1400,7 +1423,7 @@
                 h('button', { className: 'ahub-set-btn', onClick: addAgent, disabled: !canEdit }, '＋ 添加'),
               ),
               h('div', { className: 'ahub-set-hint' },
-                '每个条目一个常驻 ACP 进程 + provider acp-<id>；id 兼作斜杠命令前缀（如 /copilot …）。args 用空格分隔。'),
+                '每个条目一个常驻 ACP 进程 + provider acp-<id>；id 兼作斜杠命令前缀（如 /copilot …）。选 preset 可免填 command（按 PATH → npx 适配器自动解析），id 即预设名（codex/claude/copilot/gemini/qwen/kimi）时也可不选。args 用空格分隔。'),
               !Array.isArray(draft.acpAgents) || draft.acpAgents.length === 0
                 ? h('div', { className: 'ahub-set-hint' }, '未配置额外后端。')
                 : draft.acpAgents.map((entry, index) => h('div', { className: 'ahub-set-agent', key: 'acp-' + index },
@@ -1419,9 +1442,17 @@
                         onChange: e => setAgentField(index, 'label', e.target.value),
                         disabled: !canEdit,
                       }),
+                      h('select', {
+                        className: 'ahub-set-input',
+                        value: String(entry?.preset ?? ''),
+                        onChange: e => setAgentPreset(index, e.target.value),
+                        disabled: !canEdit,
+                      },
+                        h('option', { value: '' }, 'preset：自定义（手填 command）'),
+                        (Array.isArray(draft.presets) ? draft.presets : []).map(p => h('option', { key: p?.id, value: String(p?.id ?? '') }, `preset：${p?.label ?? p?.id}（留空 command 自动解析）`))),
                       h('input', {
                         className: 'ahub-set-input',
-                        placeholder: 'command（如 copilot.exe）',
+                        placeholder: 'command（如 copilot.exe；选 preset 可留空）',
                         value: String(entry?.command ?? ''),
                         onChange: e => setAgentField(index, 'command', e.target.value),
                         disabled: !canEdit,
@@ -1495,6 +1526,17 @@
                   h('div', { className: 'ahub-set-main' },
                     h('div', { className: 'ahub-set-label' }, '启动预热（老自动识别）'),
                     h('div', { className: 'ahub-set-sub' }, '开启后 DSH 启动 2 秒即后台探测全部后端；默认关闭（懒加载）')),
+                ),
+                h('label', { className: 'ahub-set-row ahub-set-check' },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: draft.acpSniff !== false,
+                    onChange: e => setField('acpSniff', e.target.checked),
+                    disabled: !canEdit,
+                  }),
+                  h('div', { className: 'ahub-set-main' },
+                    h('div', { className: 'ahub-set-label' }, '嗅探内置预设 agent'),
+                    h('div', { className: 'ahub-set-sub' }, '扫描 PATH：检测到的预设（codex/claude/copilot/gemini/qwen/kimi 等）自动出现在接管列表，未检测到静默不显示；默认开启')),
                 ),
                 h('label', { className: 'ahub-set-row ahub-set-check' },
                   h('input', {

@@ -22,12 +22,16 @@
  *      the Agent Client Protocol spec (agentclientprotocol.com).
  *
  *   2b. Configured ACP agents (config key `acpAgents`: one entry per agent,
- *       {id, label?, command, args?[], framing?('lsp'|'ndjson'),
+ *       {id, label?, command?, args?[], preset?, env?, framing?('lsp'|'ndjson'),
  *       initialize?('required'|'best-effort'), initializeTimeoutMs?}) — each
  *       valid entry gets its OWN long-lived AcpRuntime and is exposed as LLM
- *       provider `acp-<id>` plus a picker backend with that id. framing /
- *       initialize / initializeTimeoutMs are passed through to AcpRuntime
- *       verbatim (the runtime owns their semantics).
+ *       provider `acp-<id>` plus a picker backend with that id. `command` is
+ *       optional when the id or `preset` names a built-in preset (agents.js):
+ *       the preset resolves the adapter on PATH, falls back to its official
+ *       npx package, injects the native-CLI env var (CLAUDE_CODE_EXECUTABLE /
+ *       CODEX_PATH) and fills framing/initialize defaults. Entry values always
+ *       win; framing / initialize / initializeTimeoutMs are passed through to
+ *       AcpRuntime verbatim (the runtime owns their semantics).
  *
  * Tools registered (root layer, beside the shipped tool-pwsh / tool-fs rows):
  *   - antigravity             run one agent turn (direct backend); returns the
@@ -66,6 +70,7 @@
 
 import { spawn } from 'node:child_process'
 import { AcpRuntime } from './acp.js'
+import { ACP_AGENT_PRESETS, resolveAcpAgentEntry, presetNameOf, presetSummaries, sniffPreset } from './agents.js'
 import { createServer } from 'node:http'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
@@ -93,7 +98,7 @@ function normalizeAgentCommandList(raw) {
 /** Cordis plugin id used by loader diagnostics. */
 export const name = 'tool-agent-hub'
 // Pure helpers exported for tests.
-export { summarizeTurn, parseModels, parseConversations, parseUsage, parseMcp, parseCompact, lastUserText, extractCwdFromMessages, buildPromptFromMessages, lastUserImageRefs, isHubProvider, ownerOfProvider, renderTurn, runAgy, AGY_MODES, AGY_EFFORTS, normalizeAgentCommandList, normalizeAcpAgentEntries }
+export { summarizeTurn, parseModels, parseConversations, parseUsage, parseMcp, parseCompact, lastUserText, extractCwdFromMessages, buildPromptFromMessages, lastUserImageRefs, isHubProvider, ownerOfProvider, renderTurn, runAgy, AGY_MODES, AGY_EFFORTS, normalizeAgentCommandList, normalizeAcpAgentEntries, ACP_AGENT_PRESETS, resolveAcpAgentEntry, presetNameOf }
 
 /** loader (module importer), tools (registration), systemPrompt (guidance). */
 export const inject = ['loader', 'tools', 'systemPrompt']
@@ -209,8 +214,31 @@ function normalizeAcpAgentEntries(raw, { warn = () => {}, strict = false } = {})
       fail('id 必须匹配 /^[a-z0-9-]{1,32}$/ 且不得与 direct/antigravity/antigravity-acp 冲突')
       continue
     }
-    if (command === '') { fail(`"${id}" 的 command 不能为空`); continue }
+    // preset: 显式字段优先；否则 id 命中内置预设时隐式启用。已知 preset 时
+    // command 可省略（agents.js 在启动时解析 PATH / npx 包）。
+    const explicitPreset = typeof entry.preset === 'string' ? entry.preset.trim() : ''
+    if (explicitPreset !== '' && !Object.hasOwn(ACP_AGENT_PRESETS, explicitPreset)) {
+      fail(`"${id}" 的 preset "${entry.preset}" 未知（内置：${Object.keys(ACP_AGENT_PRESETS).join(', ')}）`)
+      continue
+    }
+    const presetName = presetNameOf(entry)
+    if (command === '' && presetName === null) {
+      fail(`"${id}" 的 command 不能为空（写入 preset 或让 id 匹配内置预设可自动解析）`)
+      continue
+    }
     if (seen.has(id)) { fail(`id "${id}" 重复`); continue }
+    let env
+    if (entry.env !== undefined) {
+      if (entry.env === null || typeof entry.env !== 'object' || Array.isArray(entry.env)) {
+        fail(`"${id}" 的 env 必须是字符串键值对对象`)
+      } else {
+        env = {}
+        for (const [envKey, envValue] of Object.entries(entry.env)) {
+          if (typeof envKey === 'string' && envKey.trim() !== '' && typeof envValue === 'string') env[envKey.trim()] = envValue
+          else fail(`"${id}" 的 env."${String(envKey)}" 值必须是字符串，已剔除`)
+        }
+      }
+    }
     const rawArgs = Array.isArray(entry.args) ? entry.args : []
     const args = rawArgs.filter(arg => typeof arg === 'string' && arg.trim() !== '')
     if (args.length !== rawArgs.length) fail(`"${id}" 的 args 含非字符串或空项，已剔除`)
@@ -226,9 +254,11 @@ function normalizeAcpAgentEntries(raw, { warn = () => {}, strict = false } = {})
     seen.add(id)
     agents.push({
       id,
-      label: nonBlank(entry.label) ?? id,
+      label: nonBlank(entry.label) ?? (presetName !== null ? ACP_AGENT_PRESETS[presetName].label : id),
       command,
       args,
+      ...(presetName !== null ? { preset: presetName } : {}),
+      ...(env !== undefined ? { env } : {}),
       ...(framing !== undefined ? { framing } : {}),
       ...(initialize !== undefined ? { initialize } : {}),
     ...(initializeTimeoutMs !== undefined ? { initializeTimeoutMs } : {}),
@@ -733,21 +763,61 @@ export async function apply(ctx, config) {
      * Windows 上 agy 自身子进程弹出黑色控制台窗口的体验问题。
      */
     probeOnStart: config?.probeOnStart === true,
+    /**
+     * 内置预设嗅探（agents.js）：true（默认）= apply() 时扫描 PATH，检测到的
+     * 预设 agent 自动挂载为接管后端并在列表显示；没检测到的静默跳过（不打
+     * 后端行、不报错）。false = 只用显式 acpAgents 条目。
+     */
+    acpSniff: config?.acpSniff !== false,
   }
   if (!Number.isInteger(settings.toolTimeoutMs) || settings.toolTimeoutMs < 1000) throw new Error('dsh-agent-hub: toolTimeoutMs must be an integer >= 1000')
   if (!Number.isInteger(settings.maxOutputChars) || settings.maxOutputChars < 1000) throw new Error('dsh-agent-hub: maxOutputChars must be an integer >= 1000')
 
   /**
    * Configured extra ACP agents (config key `acpAgents`): each valid entry
-   * {id, label?, command, args?[], framing?('lsp'|'ndjson'),
-   * initialize?('required'|'best-effort'), initializeTimeoutMs?} becomes one
-   * long-lived runtime, LLM provider `acp-<id>` and picker backend. Invalid
-   * entries are dropped with a warning; defaults to none.
+   * {id, label?, command?, args?[], preset?, env?, framing?, initialize?,
+   * initializeTimeoutMs?} becomes one long-lived runtime, LLM provider
+   * `acp-<id>` and picker backend. `command` may be omitted when the id or
+   * `preset` matches a built-in preset (agents.js resolves the executable).
+   * Invalid entries are dropped with a warning; defaults to none.
    */
   const { agents: acpAgents } = normalizeAcpAgentEntries(config?.acpAgents, {
     warn: reason => ctx.logger?.warn?.(`dsh-agent-hub: dropping invalid acpAgents entry (${reason})`),
   })
   const acpAgentIds = new Set(acpAgents.map(agent => agent.id))
+
+  /**
+   * 嗅探内置预设（agents.js）：适配器本体在 PATH、自包含包的 runner（npx/uvx）
+   * 在 PATH、或 envVar 适配器的本地 CLI 在 PATH —— 三者任一命中才挂载并在
+   * 接管列表显示；否则静默跳过（无后端行、无报错，仅一条 info 汇总）。显式
+   * acpAgents 条目同 id 时优先，预设不再重复嗅探。
+   */
+  const sniffedAgents = []
+  if (settings.acpSniff) {
+    for (const [presetId, preset] of Object.entries(ACP_AGENT_PRESETS)) {
+      if (acpAgentIds.has(presetId) || RESERVED_ACP_AGENT_IDS.has(presetId)) continue
+      const plan = sniffPreset(preset)
+      if (plan === null) continue
+      sniffedAgents.push({
+        id: presetId,
+        label: preset.label ?? presetId,
+        preset: presetId,
+        command: plan.command,
+        args: plan.args,
+        env: plan.env,
+        ...(plan.framing !== undefined ? { framing: plan.framing } : {}),
+        ...(plan.initialize !== undefined ? { initialize: plan.initialize } : {}),
+        ...(plan.initializeTimeoutMs !== undefined ? { initializeTimeoutMs: plan.initializeTimeoutMs } : {}),
+        sniffed: true,
+      })
+    }
+    if (sniffedAgents.length > 0) {
+      ctx.logger?.info?.(`dsh-agent-hub: sniffed ACP agents: ${sniffedAgents.map(a => a.id).join(', ')}`)
+    }
+  }
+  /** 显式条目 + 嗅探条目的统一视图（挂载 / 后端列表 / provider 行共用）。 */
+  const acpAgentEntries = [...acpAgents, ...sniffedAgents]
+  const allAcpAgentIds = new Set([...acpAgentIds, ...sniffedAgents.map(agent => agent.id)])
 
   /**
    * UI preferences (composer AGY picker): per-backend model/effort/mode plus
@@ -760,7 +830,7 @@ export async function apply(ctx, config) {
     const trimmed = value.trim()
     if (trimmed === 'direct' || trimmed === 'antigravity') return 'direct'
     if (trimmed === 'acp' || trimmed === 'antigravity-acp') return 'antigravity-acp'
-    if (acpAgentIds.has(trimmed)) return trimmed
+    if (allAcpAgentIds.has(trimmed)) return trimmed
     return null
   }
   const prefs = {
@@ -952,7 +1022,7 @@ export async function apply(ctx, config) {
     const trimmed = value.trim()
     if (trimmed === 'dsh' || trimmed === 'native') return 'dsh'
     if (trimmed === 'agy' || trimmed === 'direct' || trimmed === 'antigravity' || trimmed === 'antigravity-acp' || trimmed === 'acp') return 'agy'
-    if (acpAgentIds.has(trimmed)) return trimmed
+    if (allAcpAgentIds.has(trimmed)) return trimmed
     return null
   }
   const normalizeBindingRecord = raw => {
@@ -1273,13 +1343,28 @@ export async function apply(ctx, config) {
   }
 
   mountAcpRuntime('antigravity-acp', { executable: settings.cli })
-  for (const agent of acpAgents) {
+  for (const agent of acpAgentEntries) {
+    // Resolve the launch plan: an explicit command wins verbatim; otherwise
+    // the preset table finds the adapter on PATH, falls back to its official
+    // npx package, and exports the native-CLI env var (CLAUDE_CODE_EXECUTABLE
+    // / CODEX_PATH) so adapters attach to the locally installed CLI. Entry
+    // framing/initialize override preset defaults.
+    const preset = agent.preset !== undefined ? ACP_AGENT_PRESETS[agent.preset] : null
+    const plan = preset != null ? resolveAcpAgentEntry(agent, preset) : null
+    if (plan === null && agent.command === '') {
+      ctx.logger?.warn?.(`dsh-agent-hub: ACP agent "${agent.id}" 无法解析可执行文件（无 command，预设不在 PATH 且无 npx 回退），已跳过`)
+      continue
+    }
+    const framing = agent.framing ?? plan?.framing
+    const initialize = agent.initialize ?? plan?.initialize
+    const initializeTimeoutMs = agent.initializeTimeoutMs ?? plan?.initializeTimeoutMs
     mountAcpRuntime(agent.id, {
-      executable: agent.command,
-      spawnArgs: agent.args,
-      ...(agent.framing !== undefined ? { framing: agent.framing } : {}),
-      ...(agent.initialize !== undefined ? { initialize: agent.initialize } : {}),
-      ...(agent.initializeTimeoutMs !== undefined ? { initializeTimeoutMs: agent.initializeTimeoutMs } : {}),
+      executable: plan?.command ?? agent.command,
+      spawnArgs: plan?.args ?? agent.args,
+      ...(plan?.env !== undefined && Object.keys(plan.env).length > 0 ? { env: plan.env } : {}),
+      ...(framing !== undefined ? { framing } : {}),
+      ...(initialize !== undefined ? { initialize } : {}),
+      ...(initializeTimeoutMs !== undefined ? { initializeTimeoutMs } : {}),
     })
   }
 
@@ -1412,6 +1497,10 @@ export async function apply(ctx, config) {
     if (patch.probeOnStart !== undefined) {
       if (typeof patch.probeOnStart !== 'boolean') return { error: 'probeOnStart 必须是布尔值' }
       value.probeOnStart = patch.probeOnStart
+    }
+    if (patch.acpSniff !== undefined) {
+      if (typeof patch.acpSniff !== 'boolean') return { error: 'acpSniff 必须是布尔值' }
+      value.acpSniff = patch.acpSniff
     }
     if (patch.guidance !== undefined) {
       if (typeof patch.guidance !== 'string') return { error: 'guidance 必须是字符串' }
@@ -1553,6 +1642,7 @@ export async function apply(ctx, config) {
             sendJson(res, 200, {
               config: config && typeof config === 'object' ? config : {},
               canEdit: editor !== undefined && typeof editor.edit === 'function' && entry !== undefined,
+              presets: presetSummaries(),
             })
           } catch (error) {
             sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) })
@@ -1601,7 +1691,7 @@ export async function apply(ctx, config) {
         try {
           sessionId = new URL(req.url ?? '', 'http://127.0.0.1').searchParams.get('sessionId')?.trim() ?? ''
         } catch { /* ignore malformed url */ }
-        const acpBackendIds = ['antigravity-acp', ...acpAgents.map(agent => agent.id)]
+        const acpBackendIds = ['antigravity-acp', ...acpAgentEntries.map(agent => agent.id)]
         // refresh=1 (capsule middle-click): bypass every cache and re-probe
         // synchronously, then answer with the fresh catalogs.
         let forceCatalogRefresh = false
@@ -1661,7 +1751,7 @@ export async function apply(ctx, config) {
               },
             },
           },
-          ...acpAgents.map((agent, index) => {
+          ...acpAgentEntries.map((agent, index) => {
             const catalog = agentCatalogs[index]
             return {
               id: agent.id,
@@ -1724,7 +1814,7 @@ export async function apply(ctx, config) {
               models: agyAcpModels,
               modes: agyAcpModes,
             },
-            ...acpAgents.map((agent, index) => {
+            ...acpAgentEntries.map((agent, index) => {
               const catalog = agentCatalogs[index]
               return {
                 id: agent.id,
@@ -1819,7 +1909,7 @@ export async function apply(ctx, config) {
             if (backend === null) {
               if (ownerRaw === 'agy') {
                 backend = request?.transport === 'direct' ? 'direct' : 'antigravity-acp'
-              } else if (ownerRaw !== '' && acpAgentIds.has(ownerRaw)) {
+              } else if (ownerRaw !== '' && allAcpAgentIds.has(ownerRaw)) {
                 backend = ownerRaw
               }
             }
@@ -2134,7 +2224,7 @@ export async function apply(ctx, config) {
               const backend = normalizeBackendId(typeof payload?.backend === 'string' ? payload.backend : '')
               if (sessionId === '') return sendJson(res, 400, { error: 'sessionId is required' })
               if (convId === '') return sendJson(res, 400, { error: 'convId is required' })
-              if (backend === null || !(backend === 'direct' || backend === 'antigravity-acp' || acpAgentIds.has(backend))) {
+              if (backend === null || !(backend === 'direct' || backend === 'antigravity-acp' || allAcpAgentIds.has(backend))) {
                 return sendJson(res, 400, { error: 'backend must be "direct", "antigravity-acp" or a configured acp agent id' })
               }
               if (backend === 'direct') {
@@ -3312,7 +3402,10 @@ export async function apply(ctx, config) {
      */
     const makeAcpAdapter = (runtime, providerId, providerLabel, guidance = '') => {
       const backendId = backendIdOfProvider(providerId)
-      const agentContextWindow = acpAgents.find(a => a.id === backendId)?.contextWindow ?? DEFAULT_ACP_CONTEXT_WINDOW
+      const acpAgentEntry = acpAgentEntries.find(a => a.id === backendId)
+  const agentContextWindow = acpAgentEntry?.contextWindow
+    ?? (acpAgentEntry?.preset !== undefined ? ACP_AGENT_PRESETS[acpAgentEntry.preset]?.contextWindow : undefined)
+    ?? DEFAULT_ACP_CONTEXT_WINDOW
       const agentGuidance = nonBlank(guidance) ?? ''
       const modalitiesFor = () => (
         providerId === 'antigravity-acp' || runtime.promptCapabilities?.image === true
@@ -3601,7 +3694,7 @@ export async function apply(ctx, config) {
     const acpAdapter = new (makeAcpAdapter(acpRuntimes.get('antigravity-acp'), 'antigravity-acp', 'Antigravity ACP (agy)', settings.guidance))()
     targetCtx.effect(() => llmService.registerAdapter(['antigravity'], adapter), 'dsh-agent-hub: llm adapter (direct)')
     targetCtx.effect(() => llmService.registerAdapter(['antigravity-acp'], acpAdapter), 'dsh-agent-hub: llm adapter (acp)')
-    for (const agent of acpAgents) {
+    for (const agent of acpAgentEntries) {
       const agentAdapter = new (makeAcpAdapter(acpRuntimes.get(agent.id), `acp-${agent.id}`, agent.label, agent.guidance ?? settings.guidance))()
       targetCtx.effect(() => llmService.registerAdapter([`acp-${agent.id}`], agentAdapter), `dsh-agent-hub: llm adapter (acp ${agent.id})`)
     }
@@ -3630,7 +3723,7 @@ export async function apply(ctx, config) {
   ].join('\n')
 
   /** Values `/agy backend <value>` accepts: canonical backend ids + the legacy 'acp' alias. */
-  const BACKEND_CMD_VALUES = new Set(['direct', 'acp', 'antigravity-acp', ...acpAgentIds])
+  const BACKEND_CMD_VALUES = new Set(['direct', 'acp', 'antigravity-acp', ...allAcpAgentIds])
 
   /**
    * Run one dispatched task through an ACP backend's shared process, keyed
@@ -3684,13 +3777,13 @@ export async function apply(ctx, config) {
     if (commandsService === undefined || typeof commandsService.register !== 'function') return
     const registered = new Map()
     const apply = () => {
-      const wanted = new Set(acpAgents.map(agent => agent.id))
+      const wanted = new Set(acpAgentEntries.map(agent => agent.id))
       for (const [name, disposer] of registered) {
         if (wanted.has(name)) continue
         try { disposer() } catch { /* already gone */ }
         registered.delete(name)
       }
-      for (const agent of acpAgents) {
+      for (const agent of acpAgentEntries) {
         if (registered.has(agent.id)) continue
         try {
           const disposer = commandsService.register({
@@ -3769,7 +3862,7 @@ export async function apply(ctx, config) {
           const hint = acpRuntimes.has(prefs.backend)
             ? prefs.backend === 'antigravity-acp'
               ? 'ACP：常驻 `agy acp --stdio` 进程（流式输出、上下文用量、权限走 DSH 审批）。在模型选择器中选 "Antigravity ACP" 即可整会话使用。'
-              : `ACP：常驻进程型 agent（${prefs.backend}，来自 acpAgents 配置）。在模型选择器中选择对应模型即可整会话使用。`
+              : `ACP：常驻进程型 agent（${prefs.backend}，来自 acpAgents 配置或内置预设嗅探）。在模型选择器中选择对应模型即可整会话使用。`
             : 'direct：每轮一个 agy 进程（成熟回退路径）。在模型选择器中选 "Antigravity" 即可整会话使用。'
           return { kind: 'success', text: `默认后端：${prefs.backend}\n${hint}` }
         }
@@ -3905,7 +3998,7 @@ export async function apply(ctx, config) {
       const sessionId = invocation.agent?.id
       const cwd = invocation.agent?.session?.cwd ?? invocation.agent?.options?.cwd ?? resolveSessionCwd(sessionId)
       const owner = backendId === 'antigravity-acp' ? 'agy' : backendId
-      const ownerLabel = backendId === 'antigravity-acp' ? 'AGY' : (acpAgents.find(a => a.id === backendId)?.label ?? backendId)
+      const ownerLabel = backendId === 'antigravity-acp' ? 'AGY' : (acpAgentEntries.find(a => a.id === backendId)?.label ?? backendId)
       const binding = getSessionBinding(sessionId)
       if (binding === null || binding.owner !== owner) {
         return { kind: 'error', text: `/${command.name} 是 ${ownerLabel} 的命令；当前会话未由 ${ownerLabel} 接管（点左侧大胶囊切换后再试）。` }
@@ -3973,7 +4066,7 @@ export async function apply(ctx, config) {
       }
       for (const [name, { backendId, command }] of wanted) {
         if (registered.has(name)) continue
-        const ownerLabel = backendId === 'antigravity-acp' ? 'AGY' : (acpAgents.find(a => a.id === backendId)?.label ?? backendId)
+        const ownerLabel = backendId === 'antigravity-acp' ? 'AGY' : (acpAgentEntries.find(a => a.id === backendId)?.label ?? backendId)
         try {
           const disposer = commandsService.register({
             definitionId: `dsh-acp-agy-agents-hub:agentcmd:${backendId}:${name}`,

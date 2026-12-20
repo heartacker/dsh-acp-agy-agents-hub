@@ -65,10 +65,12 @@ const REQUEST_TIMEOUT_MS = 60_000
  * Never constructed directly — AcpRuntime.ensure() owns the lifecycle.
  */
 class AcpConnection {
-  constructor(executable, args, spawnCwd, onNotification, onServerRequest, onClosed, framing = 'lsp') {
+  constructor(executable, args, spawnCwd, onNotification, onServerRequest, onClosed, framing = 'lsp', env = null) {
     this.executable = executable
     this.args = args
     this.spawnCwd = spawnCwd
+    /** Extra child-process env merged over process.env (adapter launch plans). */
+    this.env = env !== null && typeof env === 'object' ? { ...env } : null
     /** 'lsp' (Content-Length) | 'ndjson' (newline-delimited JSON). */
     this.framing = framing === 'ndjson' ? 'ndjson' : 'lsp'
     /** Windows npm shim (.cmd/.bat) → must spawn through cmd.exe, see start(). */
@@ -98,6 +100,9 @@ class AcpConnection {
       cwd: this.spawnCwd,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
+    }
+    if (this.env !== null && Object.keys(this.env).length > 0) {
+      spawnOptions.env = { ...process.env, ...this.env }
     }
     this.child = this.cmdShim
       ? spawn(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', this.executable, ...this.args], spawnOptions)
@@ -242,7 +247,12 @@ class AcpConnection {
       // cmd.exe shim: the real agent is a GRANDCHILD of the wrapper, so
       // killing the wrapper alone orphans it — tear down the whole tree.
       try {
-        spawn('taskkill', ['/pid', String(this.child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+        const taskkill = spawn('taskkill', ['/pid', String(this.child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+        // Never let the teardown helper hold the event loop open (a hung
+        // taskkill kept probe scripts alive after dispose) or crash the host
+        // with an unhandled async 'error' (taskkill missing from PATH).
+        taskkill.unref?.()
+        taskkill.on?.('error', () => {})
       } catch { /* best effort */ }
     }
     try { this.child?.kill() } catch { /* already gone */ }
@@ -331,6 +341,8 @@ export class AcpRuntime {
     this.executable = options.executable
     this.spawnArgs = options.spawnArgs ?? ['acp', '--stdio']
     this.spawnCwd = options.spawnCwd ?? process.cwd()
+    /** Extra child-process env ({VAR: value}) merged over process.env at spawn. */
+    this.env = options.env !== null && typeof options.env === 'object' ? { ...options.env } : null
     /** Wire framing passed through to AcpConnection: 'lsp' (agy) | 'ndjson' (Copilot CLI). */
     this.framing = options.framing === 'ndjson' ? 'ndjson' : 'lsp'
     /** 'required': initialize must answer (agy). 'best-effort': timeout/failure → warn + ready. */
@@ -426,6 +438,7 @@ export class AcpRuntime {
       (conn, message) => this.handleServerRequest(conn, message),
       conn => this.handleClosed(conn),
       this.framing,
+      this.env,
     )
     this.connection = connection
     this.initializePromise = (async () => {

@@ -1,6 +1,6 @@
 {
   "name": "dsh-acp-agy-agents-hub",
-  "version": "0.4.4",
+  "version": "0.6.0",
   "type": "module",
   "description": "Unified agent bridge for DeepSeek Harness: Google Antigravity via direct CLI and ACP (agy acp --stdio), extra ACP agents (e.g. GitHub Copilot CLI), plus the composer agent selector.",
   "license": "MIT",
@@ -29,12 +29,14 @@
   "exports": {
     ".": "./index.js",
     "./acp": "./acp.js",
+    "./agents": "./agents.js",
     "./client": "./client.js",
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
     "acp.js",
+    "agents.js",
     "client.js",
     "hook.js",
     "cordis.patch.yml",
@@ -42,7 +44,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "check": "node --check index.js && node --check acp.js && node --check client.js && node --check hook.js"
+    "check": "node --check index.js && node --check acp.js && node --check agents.js && node --check client.js && node --check hook.js"
   },
   "dsh": {
     "bundle": {
