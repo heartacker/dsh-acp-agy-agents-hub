@@ -2311,7 +2311,10 @@ export async function apply(ctx, config) {
      * from the plugin bundle as image/svg+xml — no network dependency
      * (favicon services were brand-wrong at 18px and regionally flaky).
      * The client renders the same marks inline; keep client.js's
-     * SEGMENT_LOGOS in sync with SEGMENT_MARKS here.
+     * SEGMENT_LOGOS in sync with SEGMENT_MARKS here — except Copilot/Codex:
+     * the client uses fill="currentColor" there so the near-black brand ink
+     * adapts to dark themes, while this route serves the official fixed ink
+     * for standalone (<img>/bookmark) references.
      * An unknown id answers 404 and the client falls back to glyphs.
      */
     const segmentIcons = new Map()
