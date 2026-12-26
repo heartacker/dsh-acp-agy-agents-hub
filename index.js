@@ -1180,7 +1180,16 @@ export async function apply(ctx, config) {
         if (typeof backend === 'string' && backend !== '' && typeof id === 'string' && id !== '') map.set(backend, id)
       }
       return map
-    } catch { /* fresh state */ }
+    } catch {
+      // Absent or unparsable state file: start fresh. ALWAYS return a Map —
+      // aux callers (stream's persistedResumeId lookup, rememberAuxSession)
+      // read it unguarded, and a fall-through here made auxSessions undefined,
+      // crashing every aux prompt (session titles, compaction) with
+      // "Cannot read properties of undefined (reading 'get')" — and because
+      // rememberAuxSession writes the file only after a .get() that never ran,
+      // the missing file could never self-create. v0.6.6.
+      return new Map()
+    }
   })()
   const rememberAuxSession = (backendId, acpSessionId) => {
     if (typeof acpSessionId !== 'string' || acpSessionId === '' || auxSessions.get(backendId) === acpSessionId) return
